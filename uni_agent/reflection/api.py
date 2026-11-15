@@ -35,6 +35,12 @@ DIGEST_FIELDS = frozenset({"task", "gold", "successes"})
 MAX_DIGEST_SUCCESSES = 3
 #: the ``{digest}`` of a failure whose task had no successful attempt, or whose digest could not be written
 NO_DIGEST = "(none)"
+#: ``{success}`` is one successful attempt of the failure's task: its reasoning whole (a runaway turn cut to its first
+#: and last characters), each command and each output on one line, its patch capped
+SUCCESS_THOUGHT_CHARS = (2000, 1000)
+SUCCESS_COMMAND_CHARS = 220
+SUCCESS_OUTPUT_CHARS = 110
+SUCCESS_PATCH_CHARS = 20_000
 #: the fields the writer may name: only the turns before the placed one, and the placement's diagnosis
 WRITER_FIELDS = frozenset({"task", "turn", "turns_before", "mistake", "type", "type_rule", "seen_before", "gold"})
 #: a high-effort read of a 150-turn trace takes minutes
@@ -140,11 +146,22 @@ GROUPED_NOTES_SCHEMA = {"type": "object", "additionalProperties": False, "requir
                             "properties": _GROUPED_NOTE}}, "no_note_reason": _STR}}
 DIGEST_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["digest"],
                  "properties": {"digest": _STR}}
+_REFERENCE_NOTE = {"turn": {"type": "integer"}, "quote": _STR, "reason": _STR, "note": _STR}
+_COMPARED_NOTE = {"turn": {"type": "integer"}, "quote": _STR, "success_turn": _STR, "reason": _STR, "note": _STR}
+#: the failure in a sentence or two, then the notes; a compared note names the successful attempt's turn it rests on
+COMPARED_NOTES_SCHEMA, REFERENCE_NOTES_SCHEMA = (
+    {"type": "object", "additionalProperties": False, "required": ["failure", "notes", "no_note_reason"],
+     "properties": {"failure": _STR, "notes": {"type": "array", "items": {
+         "type": "object", "additionalProperties": False, "required": list(note), "properties": note}},
+         "no_note_reason": _STR}}
+    for note in (_COMPARED_NOTE, _REFERENCE_NOTE))
 SCHEMAS = {"hints": ("hint_positions", ANSWER_SCHEMA), "turn_hint": ("hint_turn", TURN_HINT_SCHEMA),
            "placement": ("hint_placement", PLACEMENT_SCHEMA), "note": ("hint_note", NOTE_SCHEMA),
            "check": ("hint_note", NOTE_SCHEMA), "placed_checks": ("hint_notes", PLACED_CHECKS_SCHEMA),
            "placed_notes": ("hint_notes", PLACED_NOTES_SCHEMA), "grouped_notes": ("hint_notes", GROUPED_NOTES_SCHEMA),
-           "digest": ("success_digest", DIGEST_SCHEMA)}
+           "digest": ("success_digest", DIGEST_SCHEMA),
+           "compared_notes": ("hint_notes", COMPARED_NOTES_SCHEMA),
+           "reference_notes": ("hint_notes", REFERENCE_NOTES_SCHEMA)}
 
 
 def fence(text: str, lang: str = "") -> str:
@@ -217,6 +234,11 @@ class ApiReflectionConfig(BaseReflectionConfig):
     def trace_calls(self) -> list[CallSpec]:
         return [call for call in self.calls if call.per != "task"]
 
+    @property
+    def reads_successes(self) -> bool:
+        """Whether a failure's call reads one of its task's successful attempts, which are awaited first."""
+        return [call.parse for call in self.trace_calls] == ["compared_notes", "reference_notes"]
+
     @model_validator(mode="after")
     def _check_calls(self):
         digest = self.digest_call
@@ -235,9 +257,18 @@ class ApiReflectionConfig(BaseReflectionConfig):
         parses = [call.parse for call in self.trace_calls]
         if "digest" in parses or any(call.per != "trace" for call in self.trace_calls):
             raise ValueError("the api reflector's calls after the digest are per-trace calls")
-        if len(parses) == 2:
+        if self.reads_successes:
+            if digest is not None or not self.failed_only:
+                raise ValueError("a compared_notes call reads a failure's successful sibling: no digest call, and "
+                                 "failed_only stays on")
+            if ["success" in _fields(call.user) for call in self.trace_calls] != [True, False]:
+                raise ValueError("the compared_notes call names {success}; the reference_notes call, for a task no "
+                                 "attempt solved, does not")
+            allowed = (FIELDS | {"success"}, FIELDS)
+        elif len(parses) == 2:
             if parses[0] != "placement" or parses[1] not in ("note", "check"):
-                raise ValueError("the api reflector's two calls are a placement, then a note or a check")
+                raise ValueError("the api reflector's two calls are a placement, then a note or a check, or a "
+                                 "compared_notes call, then a reference_notes call")
             allowed = (FIELDS, WRITER_FIELDS)
         elif len(parses) == 1:
             if parses[0] not in ("hints", "turn_hint", "placed_checks", "placed_notes", "grouped_notes"):
@@ -272,12 +303,13 @@ class ApiReflector(AbstractReflector):
     @rollout_trace_op
     async def reflect_trajectory(
         self, task: str, turns: list[dict], gold: str, feedback: str, outcome: str = "", agent_patch: str = "",
-        digest: str | None = None,
+        digest: str | None = None, success: dict | None = None,
     ) -> dict[int, str]:
         from openai import AsyncOpenAI, BadRequestError, RateLimitError
 
         cfg = self.config
-        first = cfg.trace_calls[0]
+        # a task no attempt solved is read against the reference alone, by the second call
+        first = cfg.trace_calls[1 if cfg.reads_successes and success is None else 0]
         issue = ISSUE.search(task or "")
         attempt = (fence(self._clip(patch_view(agent_patch, gold), cfg.max_patch_chars), "diff") if agent_patch
                    else "(empty: no change was extracted from the attempt)")
@@ -295,6 +327,8 @@ class ApiReflector(AbstractReflector):
             values["facts"] = attempt_facts(turns, agent_patch, gold)
         if "digest" in _fields(first.user):
             values["digest"] = digest or NO_DIGEST
+        if "success" in _fields(first.user):
+            values["success"] = self._render_success(success, gold)
 
         def render_user(obs_cap, resp_cap):
             return first.user.format(**values, turns=self._render_attempt(turns, obs_cap, resp_cap))
@@ -609,7 +643,7 @@ class ApiReflector(AbstractReflector):
             top = []
         elif parse == "turn_hint":
             top = [{"turn": answer.get("turn"), "hint": answer.get("hint")}]
-        elif parse in ("placed_checks", "placed_notes", "grouped_notes"):
+        elif parse in ("placed_checks", "placed_notes", "grouped_notes", "compared_notes", "reference_notes"):
             notes, version = answer.get("notes"), "check" if parse == "placed_checks" else "note"
             top = [{"turn": n.get("turn"), "hint": n.get(version)} for n in notes if isinstance(n, dict)] \
                 if isinstance(notes, list) else []
@@ -639,6 +673,30 @@ class ApiReflector(AbstractReflector):
             if names:
                 leaks[step] = names
         return leaks
+
+    def _render_success(self, success: dict, gold: str) -> str:
+        """A successful attempt as a failure's comparison reads it: every turn's reasoning, its command and its output
+        on one line each, then the attempt's patch. Its turns are P1, P2, ... to stay apart from the failure's."""
+        head, tail = SUCCESS_THOUGHT_CHARS
+        rows = []
+        for turn in success.get("turns") or []:
+            thought, closed, _ = SPECIAL.sub("", turn["response"]).partition("</think>")
+            thought = thought.replace("<think>", "").strip() if closed else ""
+            if len(thought) > head + tail:
+                thought = (f"{thought[:head]}\n[... {len(thought) - head - tail} characters of reasoning cut ...]\n"
+                           f"{thought[-tail:]}")
+            command = " | ".join(str(t["action"] or "").strip() for t in turn["tools"]).splitlines() or ["(no tool call)"]
+            more = f" (+{len(command) - 1} lines)" if len(command) > 1 else ""
+            output = [line.strip() for t in turn["tools"]
+                      for line in str(t["observation"] or "").replace("Observation:", "", 1).splitlines() if line.strip()]
+            shown = "(no output)" if not output else output[0][:SUCCESS_OUTPUT_CHARS] if len(output) == 1 else (
+                f"{output[0][:SUCCESS_OUTPUT_CHARS]} ... {output[-1][:SUCCESS_OUTPUT_CHARS]} ({len(output)} lines)")
+            rows.append(f"### P{turn['step']}\n{thought}\ncommand: {command[0][:SUCCESS_COMMAND_CHARS]}{more}\n"
+                        f"output: {shown}")
+        patch = success.get("agent_patch") or ""
+        patch = fence(self._clip(patch_view(patch, gold), SUCCESS_PATCH_CHARS), "diff") if patch else "(empty)"
+        return ("<successful_attempt>\n" + "\n\n".join(rows) + "\n</successful_attempt>\n\n"
+                "Final result of the successful attempt:\n" + patch)
 
     def _render_attempt(self, turns: list[dict], obs_cap: int | None, resp_cap: int | None) -> str:
         parts = []

@@ -73,9 +73,11 @@ class CallSpec(BaseModel):
     #: ``placed_checks`` is its one call that places notes on several turns and writes each one's check,
     #: ``placed_notes`` a call that places them and writes only each note, which is the hint;
     #: ``grouped_notes`` the same with each note labelled by its prompt's group and case and the evidence before it;
-    #: ``digest`` the per-task call's summary of the successful attempts
+    #: ``digest`` the per-task call's summary of the successful attempts;
+    #: ``compared_notes`` a call that reads one of the task's successful attempts as ``{success}`` and names, with each
+    #: note, the turn of it that went the other way; ``reference_notes`` its counterpart for a task no attempt solved
     parse: Literal["text", "turns", "hints", "turn_hint", "placement", "note", "check", "placed_checks",
-                   "placed_notes", "grouped_notes", "digest"] = "text"
+                   "placed_notes", "grouped_notes", "digest", "compared_notes", "reference_notes"] = "text"
     #: ``delete_only`` refuses a reply that introduces a word the draft did not have. The stage
     #: sees the draft, which was written with the patch, so an unconstrained rewrite can restate
     #: privileged content the stage itself never saw.

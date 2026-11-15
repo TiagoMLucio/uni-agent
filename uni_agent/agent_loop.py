@@ -24,6 +24,7 @@ from uni_agent.interaction.behaviour import behaviour_metrics
 from uni_agent.interaction.model import generation_timeout
 from uni_agent.reflection import build_reflection_config, load_reflector
 from uni_agent.reflection.api import MAX_DIGEST_SUCCESSES
+from uni_agent.reflection.facts import closest_success
 from uni_agent.reflection.group import TaskGroup
 from uni_agent.reward import load_reward_spec
 from uni_agent.skills import SkillsManager, SkillsManagerConfig
@@ -504,19 +505,20 @@ class UniAgentLoop(AgentLoopBase):
         return await self.convert_to_agent_output(interaction_result)
 
     def _task_group(self, config_dict: dict, kwargs: dict) -> TaskGroup | None:
-        """The meeting point of this attempt's task when its reflector writes a digest or reflects all-fail tasks only;
-        None otherwise."""
+        """The meeting point of this attempt's task when its reflector writes a digest, reads a successful sibling or
+        reflects all-fail tasks only; None otherwise."""
         block = config_dict.get("reflection")
         if not block or kwargs.get("validate"):
             return None
         config = build_reflection_config(block)
-        if not config.enabled or (getattr(config, "digest_call", None) is None and not config.all_fail_only):
+        if not config.enabled or (getattr(config, "digest_call", None) is None and not config.all_fail_only
+                                  and not getattr(config, "reads_successes", False)):
             return None
         size = int(self.config.actor_rollout_ref.rollout.n)
         if size < 2 or not kwargs.get("uid"):
             raise ValueError(
-                f"a digest call or all_fail_only reads a task's other attempts: rollout.n is {size}, "
-                f"uid {kwargs.get('uid')!r}"
+                f"a digest call, a compared_notes call or all_fail_only reads a task's other attempts: rollout.n is "
+                f"{size}, uid {kwargs.get('uid')!r}"
             )
         return TaskGroup(Path(config_dict["log_dir"]) / "groups" / str(kwargs["uid"]), size, self.run_id)
 
@@ -773,6 +775,10 @@ class UniAgentLoop(AgentLoopBase):
             extra = {}
             if group is not None and getattr(config, "digest_call", None) is not None:
                 extra["digest"] = await self._group_digest(group, reflector, task, gold, successes, metrics)
+            if group is not None and getattr(config, "reads_successes", False):
+                patch = (interaction_result.get("reward_extra_info") or {}).get("agent_patch") or ""
+                extra["success"] = closest_success(patch, turns, await group.attempts(successes)) if successes else None
+                metrics[AGENT_METRIC_PREFIX + "reflect_success"] = float(extra["success"] is not None)
             hints = await reflector.reflect_trajectory(
                 task=task,
                 turns=turns,

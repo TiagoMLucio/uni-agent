@@ -211,3 +211,43 @@ def attempt_facts(turns: list[dict], agent_patch: str, gold: str) -> str:
         + ("; ".join(f"{g}: turn {v}" for g, v in first_named.items()) or "none"),
         f"- submitted at turn {submitted}" if submitted is not None else "- never submitted",
     ])
+
+
+_HUNK = re.compile(r"(?m)^@@ -(\d+)(?:,(\d+))? ")
+_NAMED_FILE = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.\w{1,5}\b")
+#: two hunks this many lines apart change the same place
+_SAME_PLACE_LINES = 10
+#: a patch is read this far for the files it changes: a rare attempt leaves a generated file of 100 MB in its patch
+_PATCH_SCAN_CHARS = 2_000_000
+
+
+def _changed_places(patch: str) -> dict[str, list[tuple[int, int]]]:
+    """Source file -> the line ranges of the original file that a patch changes."""
+    places = {}
+    for path, block, _, _ in _file_blocks((patch or "")[:_PATCH_SCAN_CHARS]):
+        if is_source_path(path) and not _TEST_DIR.search(path):
+            places[path] = [(int(start), int(start) + max(int(count or 1), 1) - 1)
+                            for start, count in _HUNK.findall(block)]
+    return places
+
+
+def _named_files(turns: list[dict]) -> set[str]:
+    return {name.lstrip("/") for turn in turns for call in turn.get("tools") or []
+            for name in _NAMED_FILE.findall(str(call.get("action") or "")[:2000])}
+
+
+def closest_success(agent_patch: str, turns: list[dict], successes: list[dict]) -> dict | None:
+    """Of a task's successful attempts, the one a failed attempt shares most with: the source files both changed,
+    then the places both changed, then the files both named in a command, then the fewer turns."""
+    mine, named = _changed_places(agent_patch), _named_files(turns)
+
+    def shared(success: dict) -> tuple[int, int, int, int]:
+        theirs = _changed_places(success.get("agent_patch") or "")
+        files = [path for path in mine if path in theirs]
+        places = sum(any(a - _SAME_PLACE_LINES <= d and c - _SAME_PLACE_LINES <= b
+                         for a, b in mine[path] for c, d in theirs[path]) for path in files)
+        theirs_turns = success.get("turns") or []
+        return len(files), places, len(named & _named_files(theirs_turns)), -len(theirs_turns)
+
+    usable = [success for success in successes if success.get("turns")]
+    return max(usable, key=shared) if usable else None
