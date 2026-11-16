@@ -1108,8 +1108,9 @@ def render_diagnostic(result: dict, data: dict, *, max_chars=80000, neighbors=10
     def priority(index):
         entry = entries[index]
         if any(e.get("phase") in {"collection", "diagnostic"} for e in entry["events"]):
-            return 0
-        return 1 if entry["events"] else 2
+            return (0, 0)
+        # the target tests before the regressions: the fix is judged on them
+        return (1 if entry["label"] == "target test" else 2, 0 if entry["events"] else 1)
 
     representatives = sorted((group[0] for group in groups.values()), key=priority)
     rest = sorted((i for group in groups.values() for i in group[1:]), key=priority)

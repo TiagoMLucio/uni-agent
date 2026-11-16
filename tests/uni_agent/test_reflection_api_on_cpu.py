@@ -11,7 +11,6 @@ import pytest
 
 from uni_agent.reflection.api import ApiReflector, compact_call, compact_output, labelled_turn, unseen_names
 from uni_agent.reflection.base import ReflectionFailed
-from uni_agent.reward.diagnostic_feedback import render_diagnostic
 
 TURNS = [
     {"step": 0, "response": "Let me look.\n<tool_call>\n<function=execute_bash>\n<parameter=command>\ncat a.py\n"
@@ -200,7 +199,9 @@ def test_feedback_alone_over_budget_fails_without_a_call(monkeypatch):
     assert r.call_metrics()["reflect_over_budget"] == 2
 
 
-def test_the_last_step_also_shortens_the_passing_attempt_and_the_feedback(monkeypatch):
+def test_the_ladder_cuts_only_the_failed_attempt(monkeypatch):
+    """Down to its last step the ladder cuts the failed attempt's outputs and calls; the passing attempt and the
+    feedback (capped by the reward) reach the reflector whole."""
     seen = []
     note = {"turn": 1, "quote": "q", "success_turn": "P1", "reason": "r", "note": "ok"}
     monkeypatch.setitem(sys.modules, "openai", fake_openai(
@@ -209,21 +210,19 @@ def test_the_last_step_also_shortens_the_passing_attempt_and_the_feedback(monkey
                               include_agent_patch=False, calls=[
         {"id": "compare", "system": "sys", "parse": "compared_notes", "user": "{turns}|{success}|{feedback}"},
         {"id": "reference", "system": "sys", "parse": "reference_notes", "user": "{turns}|{gold}"}])
-    success = {"turns": [{"step": 1, "response": "q" * 20_000 + "</think>", "tools": []}], "agent_patch": ""}
-    names = [f"test_{i}" for i in range(40)]
-    graded = {"eval_completed": True, "resolved": False, "eval_report": {"found_eval_status": True, "test_status": {
-        "FAIL_TO_PASS": {"failure": names, "success": []}, "PASS_TO_PASS": {"failure": [], "success": []}}}}
-    events = [{"nodeid": n, "phase": "call", "outcome": "failed", "text": "E AssertionError: " + "x" * 3_000} for n in names]
-    feedback = render_diagnostic(graded, {"events": events, "complete": True}, max_chars=500_000)
-    assert len(feedback) > 100_000
-    r = ApiReflector(Policy(max_model_len=26_000), cfg)
-    hints = asyncio.run(r.reflect_trajectory(task=TASK, turns=TURNS, gold="", feedback=feedback, agent_patch="",
+    write = ("Write it.</think>\n<tool_call>\n<function=str_replace_editor>\n<parameter=command>\ncreate\n</parameter>\n"
+             "<parameter=path>\n/a.py\n</parameter>\n<parameter=file_text>\n" + "w" * 20_000 + "\n</parameter>\n"
+             "</function>\n</tool_call>")
+    turns = [{"step": 1, "response": write, "tools": [{"observation": "File created successfully at: /a.py"}]}]
+    success = {"turns": [{"step": 1, "response": "q" * 9_000 + "</think>", "tools": []}], "agent_patch": ""}
+    feedback = "Evaluation completed. Task not resolved.\n" + "E AssertionError: " + "x" * 2_000
+    r = ApiReflector(Policy(max_model_len=6_500), cfg)
+    hints = asyncio.run(r.reflect_trajectory(task=TASK, turns=turns, gold="", feedback=feedback, agent_patch="",
                                              success=success))
     user = seen[0]["input"]
-    assert hints == {1: "ok"} and r.call_metrics()["reflect_rung"] == 2, "only the last step fits"
-    assert user.count("q") == 3_000 and "characters of reasoning cut" in user
-    assert "details omitted" in user and "chars elided" not in user and len(user) < 90_000, \
-        "the feedback compacted by whole failure records, not cut"
+    assert hints == {1: "ok"} and r.call_metrics()["reflect_rung"] == 2, "only the step that cuts the calls fits"
+    assert user.count("w") < 10_000 and "chars elided" in user, "the failed attempt's call is cut"
+    assert "q" * 9_000 in user and feedback in user, "the passing attempt and the feedback arrive whole"
 
 
 def test_context_error_moves_to_the_next_step(monkeypatch):

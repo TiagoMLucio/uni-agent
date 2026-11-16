@@ -1027,3 +1027,20 @@ def test_the_observer_adds_only_its_own_directory_to_the_import_path(inherited):
     out = subprocess.run(["bash", "-c", f'{setup}{lines[0]}; echo "$PYTHONPATH"'], capture_output=True, text=True)
     assert out.stdout.strip().split(":") == [str(home), *([inherited] if inherited else [])]
     assert str(home) != "/tmp"
+
+
+def test_a_target_test_keeps_its_record_before_a_regression():
+    """When one detailed record fits, it is the target test's even when a regression's is smaller: the fix is judged
+    on the target tests. A target record that cannot fit at all leaves the room to the regression."""
+    events = [
+        {"nodeid": "tests/test_a.py::test_old", "phase": "call", "outcome": "failed", "text": "E KeyError: " + "r" * 2000},
+        {"nodeid": "tests/test_a.py::test_new", "phase": "call", "outcome": "failed", "text": "E ValueError: " + "t" * 3000},
+    ]
+    data = {"events": events, "complete": True}
+    graded = result(fail=["tests/test_a.py::test_new"], regressions=["tests/test_a.py::test_old"])
+    whole = render_diagnostic(graded, data, max_chars=100_000)
+    assert "t" * 2500 in whole and "r" * 1500 in whole
+    one = render_diagnostic(graded, data, max_chars=len(whole) - 1500)
+    assert "t" * 2500 in one and "r" * 1500 not in one
+    small = render_diagnostic(graded, data, max_chars=len(whole) - 2500)
+    assert "t" * 2500 not in small and "r" * 1500 in small

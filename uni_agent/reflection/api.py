@@ -22,7 +22,6 @@ from uni_agent.reflection import chatgpt_plan
 from uni_agent.reflection.base import (OVER_BUDGET, AbstractReflector, BaseReflectionConfig, ReflectionFailed,
                                       neutralised_atomic)
 from uni_agent.reflection.facts import attempt_facts, patch_view
-from uni_agent.reward.diagnostic_feedback import shrink_feedback
 from uni_agent.reflection.pipeline import CallSpec, PipelineReflectionConfig, _fields
 from uni_agent.reflection.registry import register_reflector
 from uni_agent.tracing import register_langfuse_op, rollout_trace_op, rollout_trace_span
@@ -39,10 +38,6 @@ NO_DIGEST = "(none)"
 #: ``{success}`` is one successful attempt of the failure's task: its reasoning whole (a runaway turn cut to its first
 #: and last characters), each tool call's first lines, each output's first and last lines, its patch capped
 SUCCESS_THOUGHT_CHARS = (8000, 4000)
-#: the ladder's step that cuts the calls (the last one) also shortens the passing attempt's reasoning and compacts the
-#: feedback by whole failure records (never mid-record; feedback it cannot compact stays whole)
-LAST_STEP_THOUGHT_CHARS = (2000, 1000)
-LAST_STEP_FEEDBACK_CHARS = 80_000
 SUCCESS_CALL_LINES = 3
 SUCCESS_CALL_CHARS = 150
 SUCCESS_VALUE_END_CHARS = 60
@@ -427,16 +422,11 @@ class ApiReflector(AbstractReflector):
             values["facts"] = attempt_facts(turns, agent_patch, gold)
         if "digest" in _fields(first.user):
             values["digest"] = digest or NO_DIGEST
-        last_step = {}
-        if values["feedback"] != "(not available)":
-            last_step["feedback"] = fence(shrink_feedback(feedback, LAST_STEP_FEEDBACK_CHARS))
         if "success" in _fields(first.user):
             values["success"] = self._render_success(success, gold)
-            last_step["success"] = self._render_success(success, gold, LAST_STEP_THOUGHT_CHARS)
 
         def render_user(obs_cap, resp_cap):
-            filled = values if resp_cap is None else {**values, **last_step}
-            return first.user.format(**filled, turns=self._render_attempt(turns, obs_cap, resp_cap))
+            return first.user.format(**values, turns=self._render_attempt(turns, obs_cap, resp_cap))
 
         deadline = time.monotonic() + WALL_S
         async with AsyncOpenAI(api_key=os.environ.get(cfg.api_key_env), base_url=cfg.base_url,
@@ -780,11 +770,11 @@ class ApiReflector(AbstractReflector):
                 leaks[step] = names
         return leaks
 
-    def _render_success(self, success: dict, gold: str, thought_chars: tuple[int, int] = SUCCESS_THOUGHT_CHARS) -> str:
+    def _render_success(self, success: dict, gold: str) -> str:
         """A successful attempt as a failure's comparison reads it: every turn's reasoning, the first lines of its tool
         call, the first and last lines of its output, then the attempt's patch. Its turns are P1, P2, ... to stay apart
         from the failure's."""
-        head, tail = thought_chars
+        head, tail = SUCCESS_THOUGHT_CHARS
         rows = []
         for turn in success.get("turns") or []:
             thought, closed, _ = SPECIAL.sub("", turn["response"]).partition("</think>")
