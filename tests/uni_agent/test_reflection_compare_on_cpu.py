@@ -62,20 +62,20 @@ def test_tests_and_scripts_do_not_make_two_attempts_close():
 # --- how it is shown -------------------------------------------------------------------------------
 
 
-def test_a_success_reads_as_its_reasoning_with_one_line_per_command_and_output():
+def test_a_success_reads_as_its_reasoning_with_the_first_lines_of_each_call_and_output():
     reflector = ApiReflector(Policy(), compare_config())
     success = {"agent_patch": patch("pkg/a.py", 40), "turns": [
         turn(1, "cd /repo && python - <<'EOF'\nimport pkg\nprint(pkg.f())\nEOF", thought="<think>\nThe cause is in f.",
              observation="Observation:\nfirst line\nmiddle\n\nlast line"),
-        turn(2, "ls", thought="x" * 5000, observation="one line"),
+        turn(2, "ls", thought="x" * 15_000, observation="one line"),
         {"step": 3, "response": "no reasoning tag here", "tools": []},
     ]}
     shown = reflector._render_success(success, gold="")
-    assert shown.startswith("<successful_attempt>\n### P1\nThe cause is in f.\n"
-                            "command: cd /repo && python - <<'EOF' (+3 lines)\n"
-                            "output: first line ... last line (3 lines)\n\n### P2\n")
-    assert "[... 2000 characters of reasoning cut ...]" in shown, "a runaway reasoning turn keeps its start and its end"
-    assert "command: ls\noutput: one line\n\n### P3\n\ncommand: (no tool call)\noutput: (no output)\n</successful_attempt>" in shown
+    assert shown.startswith("<successful_attempt>\n### P1\nReasoning:\nThe cause is in f.\n"
+                            "Tool Call: cd /repo && python - <<'EOF'\nimport pkg\nprint(pkg.f()) (+1 lines)\n"
+                            "Output:\nfirst line\nmiddle\nlast line\n\n### P2\n")
+    assert "[... 3000 characters of reasoning cut ...]" in shown, "a runaway reasoning turn keeps its start and its end"
+    assert "Tool Call: ls\nOutput: one line\n\n### P3\nTool Call: (no tool call)\nOutput: (no output)\n</successful_attempt>" in shown
     assert shown.endswith("Final result of the successful attempt:\n```diff\n" + patch("pkg/a.py", 40).rstrip() + "\n```")
     huge = dict(success, agent_patch=patch("pkg/a.py", 1, "y" * (3 * SUCCESS_PATCH_CHARS)))
     assert len(reflector._render_success(huge, gold="")) < len(shown) + 2 * SUCCESS_PATCH_CHARS

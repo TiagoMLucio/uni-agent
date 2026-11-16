@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from uni_agent.reflection.api import ApiReflector, unseen_names
+from uni_agent.reflection.api import ApiReflector, compact_call, compact_output, labelled_turn, unseen_names
 from uni_agent.reflection.base import ReflectionFailed
 
 TURNS = [
@@ -159,8 +159,8 @@ def test_best_turn_first_and_render(monkeypatch):
     assert hints == {2: "later"}
     user = seen[0]["input"]
     assert user.startswith("rows are dropped|0-2|")
-    assert "### Turn 0\nLet me look.\n<tool_call>\n<function=execute_bash>" in user
-    assert "### Output of turn 0\ndef parse_row(x): ...\n\n### Turn 1\nparse_row looks fine." in user
+    assert "### Turn 0\nReasoning:\nLet me look.\n\nTool Call:\nexecute_bash\ncommand: cat a.py\n\n### Output" in user
+    assert "### Output of turn 0\ndef parse_row(x): ...\n\n### Turn 1\nReasoning:\nparse_row looks fine." in user
     assert user.count("### Turn ") == 3 and "### Output of turn 2\n(no tool call)" in user
     assert seen[0]["model"] == "gpt-6-luna" and seen[0]["reasoning"] == {"effort": "high"}
     metrics = r.call_metrics()
@@ -199,6 +199,25 @@ def test_feedback_alone_over_budget_fails_without_a_call(monkeypatch):
     assert r.call_metrics()["reflect_over_budget"] == 2
 
 
+def test_the_last_step_also_shortens_the_passing_attempt_and_the_feedback(monkeypatch):
+    seen = []
+    note = {"turn": 1, "quote": "q", "success_turn": "P1", "reason": "r", "note": "ok"}
+    monkeypatch.setitem(sys.modules, "openai", fake_openai(
+        [json.dumps({"failure": "f", "notes": [note], "no_note_reason": ""})], seen, ()))
+    cfg = ApiReflector.Config(name="openai", model="gpt-6-luna", enabled=True, max_output_tokens=2_000,
+                              include_agent_patch=False, calls=[
+        {"id": "compare", "system": "sys", "parse": "compared_notes", "user": "{turns}|{success}|{feedback}"},
+        {"id": "reference", "system": "sys", "parse": "reference_notes", "user": "{turns}|{gold}"}])
+    success = {"turns": [{"step": 1, "response": "q" * 20_000 + "</think>", "tools": []}], "agent_patch": ""}
+    r = ApiReflector(Policy(max_model_len=27_000), cfg)
+    hints = asyncio.run(r.reflect_trajectory(task=TASK, turns=TURNS, gold="", feedback="f" * 100_000, agent_patch="",
+                                             success=success))
+    user = seen[0]["input"]
+    assert hints == {1: "ok"} and r.call_metrics()["reflect_rung"] == 2, "only the last step fits"
+    assert user.count("q") == 3_000 and "characters of reasoning cut" in user
+    assert 79_000 < user.count("f") < 80_100 and "chars elided" in user, "the feedback cut to 80,000 chars"
+
+
 def test_context_error_moves_to_the_next_step(monkeypatch):
     replies = [BadRequestError("context_length_exceeded"), answer((1, "ok"))]
     hints, seen, r = reflect(monkeypatch, replies, max_observation_chars=10**6)
@@ -214,10 +233,10 @@ def test_response_cut_keeps_the_reasoning_and_the_agents_words():
                 "/testbed/a.py\n</parameter>\n<parameter=file_text>\n" + "y" * 10_000 + "\n</parameter>\n"
                 "</function>\n</tool_call>")
     out = ApiReflector(Policy(), cfg)._render_attempt([{"step": 0, "response": response, "tools": []}], None, 3_800)
-    thought, _, rest = out.partition("</think>")
-    assert "t" * 5_000 in thought and "chars elided" not in thought
-    assert "I will write the module." in rest and "<function=str_replace_editor>" in rest and "chars elided" in rest
-    assert len(rest) < 3_900
+    thought, _, rest = out.partition("\n\nI will write the module.")
+    assert thought == "### Turn 0\nReasoning:\n" + "t" * 5_000, "the reasoning is whole"
+    assert rest.startswith("\n\nTool Call:\nstr_replace_editor\ncommand: create\npath: /testbed/a.py\nfile_text:\n")
+    assert "chars elided" in rest and len(rest) < 3_900
 
 
 def test_reasoning_cut_off_by_the_token_limit_stays_whole():
@@ -227,14 +246,22 @@ def test_reasoning_cut_off_by_the_token_limit_stays_whole():
     assert "r" * 5_000 in out and "chars elided" not in out
 
 
-def test_turn_is_rendered_as_generated():
+def test_turn_shows_its_reasoning_and_its_call_labelled():
     cfg = ApiReflector.Config(name="openai", model="gpt-6-luna",
                               calls=[{"id": "luna", "system": "sys", "parse": "hints", "user": "{turns}"}])
+    call = ("<tool_call>\n<function=str_replace_editor>\n<parameter=command>\nstr_replace\n</parameter>\n<parameter=path>\n"
+            "/testbed/a.py\n</parameter>\n<parameter=old_str>\nx = 1\ny = 2\n</parameter>\n</function>\n</tool_call>")
     turns = [{"step": 3, "response": "Check the parser.</think>\nI will read it.<|im_end|>", "tools": [{"observation": "x"}]},
-             {"step": 4, "response": "No reasoning here.", "tools": []}]
+             {"step": 4, "response": "Thinking cut off by the token limit", "tools": []},
+             {"step": 5, "response": "<think>\nEdit it.\n</think>\n\n" + call, "tools": [{"observation": "edited"}]},
+             {"step": 6, "response": "Broken.</think>\n<tool_call>\n<function=execute_bash>\nls", "tools": []}]
     out = ApiReflector(Policy(), cfg)._render_attempt(turns, None, None)
-    assert out == ("### Turn 3\n<think>\nCheck the parser.</think>\nI will read it.\n\n### Output of turn 3\nx\n\n"
-                   "### Turn 4\nNo reasoning here.\n\n### Output of turn 4\n(no tool call)")
+    assert out == ("### Turn 3\nReasoning:\nCheck the parser.\n\nI will read it.\n\n### Output of turn 3\nx\n\n"
+                   "### Turn 4\nReasoning:\nThinking cut off by the token limit\n\n### Output of turn 4\n(no tool call)\n\n"
+                   "### Turn 5\nReasoning:\nEdit it.\n\nTool Call:\nstr_replace_editor\ncommand: str_replace\n"
+                   "path: /testbed/a.py\nold_str:\nx = 1\ny = 2\n\n### Output of turn 5\nedited\n\n"
+                   "### Turn 6\nReasoning:\nBroken.\n\nTool Call:\n<function=execute_bash>\nls\n\n"
+                   "### Output of turn 6\n(no tool call)"), "a call that does not parse is shown as written"
 
 
 REJECTED = ("Invalid action: function 'bash' is not defined in the tools list.\n"
@@ -249,7 +276,60 @@ def test_a_rejected_call_shows_the_error_the_agent_got():
     out = ApiReflector(Policy(), cfg)._render_attempt(turns, None, None)
     assert out.endswith("### Output of turn 2\n" + REJECTED)
     success = ApiReflector(Policy(), cfg)._render_success({"turns": turns, "agent_patch": ""}, "")
-    assert "command: (rejected call)" in success and "output: Invalid action: function 'bash'" in success
+    assert "Tool Call: [bash] command: ls\nOutput:\nInvalid action: function 'bash'" in success
+
+
+def test_a_success_turn_shows_each_multiline_value_by_its_ends_and_its_output_by_its_ends():
+    cfg = ApiReflector.Config(name="openai", model="gpt-6-luna",
+                              calls=[{"id": "luna", "system": "sys", "parse": "hints", "user": "{turns}"}])
+    call = ("<tool_call>\n<function=str_replace_editor>\n<parameter=new_str>\nb = 1\nc = 2\n</parameter>\n"
+            "<parameter=old_str>\na = 1\nd = \"" + "x" * 80 + "\"\n</parameter>\n<parameter=path>\n/testbed/a.py\n</parameter>\n"
+            "<parameter=command>\nstr_replace\n</parameter>\n</function>\n</tool_call>")
+    script = ("<tool_call>\n<function=execute_bash>\n<parameter=command>\npython - <<'EOF'\nimport a\nprint(a.b)\nEOF\n"
+              "</parameter>\n</function>\n</tool_call>")
+    turns = [{"step": 4, "response": "Swap the names.</think>\n\n" + call, "tools": [{"observation": "edited"}]},
+             {"step": 5, "response": "Run it.</think>\n\n" + script,
+              "tools": [{"observation": "\n".join(f"line {i}" for i in range(1, 11))}]}]
+    success = ApiReflector(Policy(), cfg)._render_success({"turns": turns, "agent_patch": ""}, "")
+    assert ("### P4\nReasoning:\nSwap the names.\nTool Call: [str_replace_editor] command: str_replace, "
+            "path: /testbed/a.py\nold_str: a = 1 ... d = \"" + "x" * 55 + " [+26 chars] (2 lines)\n"
+            "new_str: b = 1 ... c = 2 (2 lines)\nOutput: edited") in success, \
+        "command and path first, then each multi-line value's ends (a cut end says so), old before new"
+    assert ("### P5\nReasoning:\nRun it.\nTool Call: [execute_bash]\ncommand: python - <<'EOF' ... EOF (4 lines)\n"
+            "Output:\nline 1\nline 2\n... (6 more lines) ...\nline 9\nline 10") in success, \
+        "a long output shows its first and last two lines"
+
+
+def test_no_part_of_a_turn_is_lost_and_the_executed_call_is_the_one_shown():
+    cut = ("Write it.</think>\n<tool_call>\n<function=str_replace_editor>\n<parameter=command>\ncreate\n</parameter>\n"
+           "<parameter=path>\n/a.py\n</parameter>\n<parameter=file_text>\nimport x\nline")
+    assert labelled_turn(cut).endswith("<parameter=file_text>\nimport x\nline"), "a parameter left open: as written"
+    after = ("Plan.</think>\n<tool_call>\n<function=execute_bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+             "</tool_call>\nafter text")
+    assert labelled_turn(after) == "Reasoning:\nPlan.\n\nTool Call:\nexecute_bash\ncommand: ls\n\nafter text"
+    draft = ("<think>I draft <tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call></think>\n"
+             "<tool_call>\n<function=g>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call>")
+    assert compact_call({"response": draft, "tools": []}) == "[g] b: 2", "a call drafted in the reasoning is not it"
+    long = {"tools": [{"observation": "a\n" + "b" * 200 + "\n" + "c" * 200 + "\nERROR last"}]}
+    assert compact_output(long).endswith(" [+125 chars]\nERROR last"), "four long lines: each cut, none dropped"
+
+
+@pytest.mark.parametrize("call", [
+    # a malformed opening tag the agent's parser still ran: the value it ran with sits outside any parameter
+    "<function=execute_bash>\n<parameter>\ncommand>\nC-c\n</parameter>\n<parameter=is_input>\nTrue\n</parameter>\n</function>",
+    # a parameter opened inside another one's value
+    "<function=str_replace_editor>\n<parameter=command>\n<parameter=path>\n/a.py\n</parameter>\n</function>",
+    # a call restarted in the middle
+    "<function=execute_bash>\n<parameter=command>\n</think>\n\n<tool_call>\n<function=execute_bash>\n<parameter=command>\n"
+    "ls\n</parameter>\n</function>",
+    # stray text after the call's last parameter
+    "<function=execute_bash>\n<parameter=command>\nls\n</parameter>\n</parameter>\n</function>",
+])
+def test_a_call_that_is_not_exactly_a_function_and_its_parameters_is_shown_as_written(call):
+    turn = labelled_turn(f"Try.</think>\n<tool_call>\n{call}\n</tool_call>")
+    assert turn == f"Reasoning:\nTry.\n\nTool Call:\n{call}"
+    ran = {"response": f"Try.</think>\n<tool_call>\n{call}\n</tool_call>", "tools": [{"action": "what ran"}]}
+    assert compact_call(ran) == "what ran", "the compact view falls back to the command that ran"
 
 
 def test_a_name_the_agent_read_in_a_rejection_is_not_a_leak():

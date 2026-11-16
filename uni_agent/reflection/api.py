@@ -36,10 +36,16 @@ MAX_DIGEST_SUCCESSES = 3
 #: the ``{digest}`` of a failure whose task had no successful attempt, or whose digest could not be written
 NO_DIGEST = "(none)"
 #: ``{success}`` is one successful attempt of the failure's task: its reasoning whole (a runaway turn cut to its first
-#: and last characters), each command and each output on one line, its patch capped
-SUCCESS_THOUGHT_CHARS = (2000, 1000)
-SUCCESS_COMMAND_CHARS = 220
-SUCCESS_OUTPUT_CHARS = 110
+#: and last characters), each tool call's first lines, each output's first and last lines, its patch capped
+SUCCESS_THOUGHT_CHARS = (8000, 4000)
+#: the ladder's step that cuts the calls (the last one) also shortens the passing attempt's reasoning and the feedback
+LAST_STEP_THOUGHT_CHARS = (2000, 1000)
+LAST_STEP_FEEDBACK_CHARS = 80_000
+SUCCESS_CALL_LINES = 3
+SUCCESS_CALL_CHARS = 150
+SUCCESS_VALUE_END_CHARS = 60
+SUCCESS_OUTPUT_LINES = 2
+SUCCESS_OUTPUT_CHARS = 300
 SUCCESS_PATCH_CHARS = 20_000
 #: the fields the writer may name: only the turns before the placed one, and the placement's diagnosis
 WRITER_FIELDS = frozenset({"task", "turn", "turns_before", "mistake", "type", "type_rule", "seen_before", "gold"})
@@ -75,6 +81,11 @@ _PLAN_REST: dict[str, float] = {}
 #: the chat template's special tokens, which a turn's raw response still carries
 SPECIAL = re.compile(r"<\|[^<>|\n]*\|>")
 CALL_MARKERS = ("<tool_call>", neutralised_atomic("<tool_call>"))
+#: a generated call in the qwen3_coder notation, an unclosed one running to the end of the turn
+TOOL_CALL = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
+FUNCTION = re.compile(r"<function=([^>\n]*)>(.*?)(?:</function>|$)", re.S)
+PARAMETER = re.compile(r"<parameter=([^>\n]*)>\n?(.*?)\n?</parameter>", re.S)
+MARKUP = re.compile(r"</?(?:tool_call|think)>|<function=|</function>|<parameter=")
 ISSUE = re.compile(r"<issue_description>(.*?)</issue_description>", re.S)
 #: what a hint may cite by name: every identifier in backticks, and bare dotted paths, snake_case, CamelCase
 QUOTED = re.compile(r"`([^`\n]+)`")
@@ -174,6 +185,93 @@ def raw_turn(response: str) -> str:
     tag, which the chat template writes into the prompt, put back."""
     raw = SPECIAL.sub("", response).strip()
     return "<think>\n" + raw if "</think>" in raw and not raw.startswith("<think>") else raw
+
+
+def call_parts(inner: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """A tool call's function and its parameters in the order written; ``None`` unless the call is exactly that (a
+    parameter left open, stray text or a tag inside a value: the call is shown as written, so nothing is dropped)."""
+    function = FUNCTION.search(inner)
+    if not function or inner[:function.start()].strip() or inner[function.end():].strip():
+        return None
+    body, last, params = function.group(2), 0, []
+    for m in PARAMETER.finditer(body):
+        if body[last:m.start()].strip() or MARKUP.search(m.group(2)):
+            return None
+        params.append((m.group(1), m.group(2)))
+        last = m.end()
+    return None if body[last:].strip() else (function.group(1), params)
+
+
+def labelled_turn(raw: str) -> str:
+    """A turn as its reasoning under "Reasoning:" and each call under "Tool Call:" (the function, then one
+    "name: value" per parameter), without the generated tags; a call that does not parse is shown as written.
+    A turn with no closed reasoning and no call is reasoning cut off by the turn's token limit."""
+    raw = SPECIAL.sub("", raw).strip()
+    thought, closed, rest = raw.partition("</think>")
+    if not closed:
+        thought, rest = "", raw
+    calls = list(TOOL_CALL.finditer(rest))
+    words = (rest[: calls[0].start()] if calls else rest).strip()
+    if not closed:
+        thought, words = words, ""
+    thought = thought.replace("<think>", "", 1).strip()
+    parts = [f"Reasoning:\n{thought}"] if thought else []
+    parts += [words] if words else []
+    for i, call in enumerate(calls):
+        parsed = call_parts(call.group(1))
+        shown = call.group(1).strip() if parsed is None else "\n".join(
+            [parsed[0]] + [f"{k}:\n{v}" if "\n" in v else f"{k}: {v}" for k, v in parsed[1]])
+        parts.append(f"Tool Call:\n{shown}")
+        between = rest[call.end():calls[i + 1].start() if i + 1 < len(calls) else len(rest)].strip()
+        parts += [between] if between else []
+    return "\n\n".join(parts)
+
+
+def cut_line(line: str, cap: int) -> str:
+    """A line cut to ``cap`` characters, saying how many it left out."""
+    return line if len(line) <= cap else f"{line[:cap]} [+{len(line) - cap} chars]"
+
+
+def compact_call(turn: dict) -> str:
+    """A turn's first tool call in a few lines: "[function]" with its one-line parameters (command and path first),
+    then one line per multi-line parameter, its first and last lines and its line count, so an edit shows the span
+    it replaces. A call that does not parse is its stored command."""
+    text = SPECIAL.sub("", turn["response"])
+    _, closed, after = text.partition("</think>")
+    calls = list(TOOL_CALL.finditer(after if closed else text))
+    parsed = call_parts(calls[0].group(1)) if calls else None
+    more = f" (+{len(calls) - 1} more calls)" if len(calls) > 1 else ""
+    if parsed is None:
+        lines = " | ".join(str(t["action"] or "").strip() for t in turn["tools"]).splitlines() or [
+            "(rejected call)" if turn.get("format_error") else "(no tool call)"]
+        left = len(lines) - SUCCESS_CALL_LINES
+        return "\n".join(cut_line(line, SUCCESS_CALL_CHARS) for line in lines[:SUCCESS_CALL_LINES]) + (
+            f" (+{left} lines)" if left > 0 else "")
+    name, params = parsed
+    params = sorted(params, key=lambda p: {"command": 0, "path": 1, "old_str": 2, "new_str": 3}.get(p[0], 4))
+    single = [(k, v.strip()) for k, v in params if "\n" not in v.strip()]
+    multi = [(k, v.strip().splitlines()) for k, v in params if "\n" in v.strip()]
+    end = SUCCESS_VALUE_END_CHARS
+    lines = [cut_line((f"[{name}] " + ", ".join(f"{k}: {v}" for k, v in single)).rstrip(), SUCCESS_CALL_CHARS)]
+    lines += [f"{k}: {cut_line(ls[0].strip(), end)} ... {cut_line(ls[-1].strip(), end)} ({len(ls)} lines)"
+              for k, ls in multi]
+    left = len(lines) - SUCCESS_CALL_LINES
+    return "\n".join(lines[:SUCCESS_CALL_LINES]) + (f" (+{left} more parameters)" if left > 0 else "") + more
+
+
+def compact_output(turn: dict) -> str:
+    """A turn's output as its first and last lines, the ones between counted; a rejected call's error stands for it."""
+    text = "\n".join(str(t["observation"] or "").replace("Observation:", "", 1) for t in turn["tools"])
+    lines = [line.strip() for line in (text or turn.get("format_error") or "").splitlines() if line.strip()]
+    if not lines:
+        return "(no output)"
+    n = SUCCESS_OUTPUT_LINES
+    cap = SUCCESS_OUTPUT_CHARS // (2 * n)
+    if len(lines) <= 2 * n:
+        joined = "\n".join(lines)
+        return joined if len(joined) <= SUCCESS_OUTPUT_CHARS else "\n".join(cut_line(line, cap) for line in lines)
+    head, tail = ("\n".join(cut_line(line, cap) for line in part) for part in (lines[:n], lines[-n:]))
+    return f"{head}\n... ({len(lines) - 2 * n} more lines) ...\n{tail}"
 
 
 def unseen_names(hint: str, seen: str) -> list[str]:
@@ -327,11 +425,16 @@ class ApiReflector(AbstractReflector):
             values["facts"] = attempt_facts(turns, agent_patch, gold)
         if "digest" in _fields(first.user):
             values["digest"] = digest or NO_DIGEST
+        last_step = {}
+        if values["feedback"] != "(not available)":
+            last_step["feedback"] = fence(self._clip(feedback, LAST_STEP_FEEDBACK_CHARS))
         if "success" in _fields(first.user):
             values["success"] = self._render_success(success, gold)
+            last_step["success"] = self._render_success(success, gold, LAST_STEP_THOUGHT_CHARS)
 
         def render_user(obs_cap, resp_cap):
-            return first.user.format(**values, turns=self._render_attempt(turns, obs_cap, resp_cap))
+            filled = values if resp_cap is None else {**values, **last_step}
+            return first.user.format(**filled, turns=self._render_attempt(turns, obs_cap, resp_cap))
 
         deadline = time.monotonic() + WALL_S
         async with AsyncOpenAI(api_key=os.environ.get(cfg.api_key_env), base_url=cfg.base_url,
@@ -667,17 +770,19 @@ class ApiReflector(AbstractReflector):
     def _leaks(hints: dict[int, str], turns: list[dict], task: str) -> dict[int, list[str]]:
         leaks = {}
         for step in hints:
-            seen = "\n".join([task] + [turn["response"] + "\n" + "\n".join(t["observation"] or "" for t in turn["tools"])
-                                       + "\n" + (turn.get("format_error") or "") for turn in turns if turn["step"] < step])
+            seen = "\n".join([task] + ["\n".join([turn["response"], *(t["observation"] or "" for t in turn["tools"]),
+                                                  turn.get("format_error") or ""])
+                                       for turn in turns if turn["step"] < step])
             names = unseen_names(hints[step], seen)
             if names:
                 leaks[step] = names
         return leaks
 
-    def _render_success(self, success: dict, gold: str) -> str:
-        """A successful attempt as a failure's comparison reads it: every turn's reasoning, its command and its output
-        on one line each, then the attempt's patch. Its turns are P1, P2, ... to stay apart from the failure's."""
-        head, tail = SUCCESS_THOUGHT_CHARS
+    def _render_success(self, success: dict, gold: str, thought_chars: tuple[int, int] = SUCCESS_THOUGHT_CHARS) -> str:
+        """A successful attempt as a failure's comparison reads it: every turn's reasoning, the first lines of its tool
+        call, the first and last lines of its output, then the attempt's patch. Its turns are P1, P2, ... to stay apart
+        from the failure's."""
+        head, tail = thought_chars
         rows = []
         for turn in success.get("turns") or []:
             thought, closed, _ = SPECIAL.sub("", turn["response"]).partition("</think>")
@@ -685,16 +790,9 @@ class ApiReflector(AbstractReflector):
             if len(thought) > head + tail:
                 thought = (f"{thought[:head]}\n[... {len(thought) - head - tail} characters of reasoning cut ...]\n"
                            f"{thought[-tail:]}")
-            command = " | ".join(str(t["action"] or "").strip() for t in turn["tools"]).splitlines() or [
-                "(rejected call)" if turn.get("format_error") else "(no tool call)"]
-            more = f" (+{len(command) - 1} lines)" if len(command) > 1 else ""
-            output = [line.strip() for t in turn["tools"]
-                      for line in str(t["observation"] or "").replace("Observation:", "", 1).splitlines() if line.strip()
-                      ] or [line.strip() for line in (turn.get("format_error") or "").splitlines() if line.strip()]
-            shown = "(no output)" if not output else output[0][:SUCCESS_OUTPUT_CHARS] if len(output) == 1 else (
-                f"{output[0][:SUCCESS_OUTPUT_CHARS]} ... {output[-1][:SUCCESS_OUTPUT_CHARS]} ({len(output)} lines)")
-            rows.append(f"### P{turn['step']}\n{thought}\ncommand: {command[0][:SUCCESS_COMMAND_CHARS]}{more}\n"
-                        f"output: {shown}")
+            output = compact_output(turn)
+            rows.append(f"### P{turn['step']}\n" + (f"Reasoning:\n{thought}\n" if thought else "")
+                        + f"Tool Call: {compact_call(turn)}\nOutput:" + ("\n" if "\n" in output else " ") + output)
         patch = success.get("agent_patch") or ""
         patch = fence(self._clip(patch_view(patch, gold), SUCCESS_PATCH_CHARS), "diff") if patch else "(empty)"
         return ("<successful_attempt>\n" + "\n\n".join(rows) + "\n</successful_attempt>\n\n"
@@ -705,7 +803,8 @@ class ApiReflector(AbstractReflector):
         for turn in turns:
             output = ("\n".join(t["observation"] or "" for t in turn["tools"]) if turn["tools"]
                       else turn.get("format_error") or "(no tool call)")
-            parts.append(f"### Turn {turn['step']}\n{self._clip_turn(raw_turn(turn['response']), resp_cap)}\n\n"
+            shown = labelled_turn(self._clip_turn(raw_turn(turn["response"]), resp_cap))
+            parts.append(f"### Turn {turn['step']}\n{shown}\n\n"
                          f"### Output of turn {turn['step']}\n{self._clip(output, obs_cap)}")
         return "\n\n".join(parts)
 
