@@ -66,6 +66,7 @@ class StepOutput(BaseModel):
     tool_results: list[ToolResult] = Field(default_factory=list)
     done: bool = False
     exit_reason: str = ""
+    format_error: str = ""
 
 
 def fast_deepcopy(obj):
@@ -371,6 +372,7 @@ class AgentInteraction:
                     error_msgs, self.rollout_cache
                 )
             step_output.exit_reason = "format_error"
+            step_output.format_error = error_text
             model_output_preview = "\n".join(model_output.splitlines()[:20])
             _msg = (
                 f"Fail to parse thought and action from model output.\n"

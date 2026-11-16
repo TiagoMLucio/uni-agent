@@ -237,6 +237,27 @@ def test_turn_is_rendered_as_generated():
                    "### Turn 4\nNo reasoning here.\n\n### Output of turn 4\n(no tool call)")
 
 
+REJECTED = ("Invalid action: function 'bash' is not defined in the tools list.\n"
+            "Allowed functions should be one of: ['execute_bash', 'str_replace_editor', 'submit'].")
+
+
+def test_a_rejected_call_shows_the_error_the_agent_got():
+    cfg = ApiReflector.Config(name="openai", model="gpt-6-luna",
+                              calls=[{"id": "luna", "system": "sys", "parse": "hints", "user": "{turns}"}])
+    turns = [{"step": 2, "response": "Run it.</think>\n<tool_call>\n<function=bash>\n<parameter=command>\nls\n"
+                                     "</parameter>\n</function>\n</tool_call>", "tools": [], "format_error": REJECTED}]
+    out = ApiReflector(Policy(), cfg)._render_attempt(turns, None, None)
+    assert out.endswith("### Output of turn 2\n" + REJECTED)
+    success = ApiReflector(Policy(), cfg)._render_success({"turns": turns, "agent_patch": ""}, "")
+    assert "command: (rejected call)" in success and "output: Invalid action: function 'bash'" in success
+
+
+def test_a_name_the_agent_read_in_a_rejection_is_not_a_leak():
+    turns = [{"step": 1, "response": "<tool_call>\n<function=bash>", "tools": [], "format_error": REJECTED},
+             {"step": 2, "response": "", "tools": []}]
+    assert ApiReflector._leaks({2: "Call `execute_bash`, not `bash`."}, turns, "fix it") == {}
+
+
 def turn_hint(turn, hint):
     return json.dumps({"problem": "p", "turn": turn, "evidence": "e", "hint": hint})
 

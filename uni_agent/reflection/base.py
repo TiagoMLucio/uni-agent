@@ -378,6 +378,7 @@ class AbstractReflector(ABC):
                     )
                     for r in turn["tools"]
                 )
+                or self._clip(self._strip_atomic(turn.get("format_error") or ""), obs_cap)
                 or "(no tool calls)",
             )
             for turn in turns

@@ -668,7 +668,7 @@ class ApiReflector(AbstractReflector):
         leaks = {}
         for step in hints:
             seen = "\n".join([task] + [turn["response"] + "\n" + "\n".join(t["observation"] or "" for t in turn["tools"])
-                                       for turn in turns if turn["step"] < step])
+                                       + "\n" + (turn.get("format_error") or "") for turn in turns if turn["step"] < step])
             names = unseen_names(hints[step], seen)
             if names:
                 leaks[step] = names
@@ -685,10 +685,12 @@ class ApiReflector(AbstractReflector):
             if len(thought) > head + tail:
                 thought = (f"{thought[:head]}\n[... {len(thought) - head - tail} characters of reasoning cut ...]\n"
                            f"{thought[-tail:]}")
-            command = " | ".join(str(t["action"] or "").strip() for t in turn["tools"]).splitlines() or ["(no tool call)"]
+            command = " | ".join(str(t["action"] or "").strip() for t in turn["tools"]).splitlines() or [
+                "(rejected call)" if turn.get("format_error") else "(no tool call)"]
             more = f" (+{len(command) - 1} lines)" if len(command) > 1 else ""
             output = [line.strip() for t in turn["tools"]
-                      for line in str(t["observation"] or "").replace("Observation:", "", 1).splitlines() if line.strip()]
+                      for line in str(t["observation"] or "").replace("Observation:", "", 1).splitlines() if line.strip()
+                      ] or [line.strip() for line in (turn.get("format_error") or "").splitlines() if line.strip()]
             shown = "(no output)" if not output else output[0][:SUCCESS_OUTPUT_CHARS] if len(output) == 1 else (
                 f"{output[0][:SUCCESS_OUTPUT_CHARS]} ... {output[-1][:SUCCESS_OUTPUT_CHARS]} ({len(output)} lines)")
             rows.append(f"### P{turn['step']}\n{thought}\ncommand: {command[0][:SUCCESS_COMMAND_CHARS]}{more}\n"
@@ -701,7 +703,8 @@ class ApiReflector(AbstractReflector):
     def _render_attempt(self, turns: list[dict], obs_cap: int | None, resp_cap: int | None) -> str:
         parts = []
         for turn in turns:
-            output = "\n".join(t["observation"] or "" for t in turn["tools"]) if turn["tools"] else "(no tool call)"
+            output = ("\n".join(t["observation"] or "" for t in turn["tools"]) if turn["tools"]
+                      else turn.get("format_error") or "(no tool call)")
             parts.append(f"### Turn {turn['step']}\n{self._clip_turn(raw_turn(turn['response']), resp_cap)}\n\n"
                          f"### Output of turn {turn['step']}\n{self._clip(output, obs_cap)}")
         return "\n\n".join(parts)

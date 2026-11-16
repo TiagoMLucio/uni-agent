@@ -306,6 +306,7 @@ def _turn_table(interaction_result: dict) -> tuple[list[dict], str, int]:
                     {"name": r.name, "action": r.action, "observation": r.observation}
                     for r in steps[step_idx].tool_results
                 ],
+                "format_error": steps[step_idx].format_error,
             }
             for segment in segments
             for step_idx, start, end in segment["rollout_cache"].get("turn_spans") or []

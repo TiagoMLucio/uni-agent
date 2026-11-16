@@ -544,6 +544,7 @@ def _traj_step(idx, tools=(), exit_reason="turn_done"):
         tool_results=[types.SimpleNamespace(name=n, action=a, observation=o) for n, a, o in tools],
         exit_reason=exit_reason,
         done=False,
+        format_error="",
     )
 
 

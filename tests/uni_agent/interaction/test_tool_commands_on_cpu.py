@@ -154,6 +154,7 @@ def test_a_disabled_command_never_reaches_the_sandbox_and_counts_as_a_format_err
     assert out.exit_reason == "format_error"
     assert executed == []
     assert "command 'undo_edit' is not enabled" in it.messages[-1]["content"]
+    assert out.format_error == it.messages[-1]["content"], "the step keeps what the model was told"
     assert behaviour_metrics([out])["format_errors"] == 1
 
 

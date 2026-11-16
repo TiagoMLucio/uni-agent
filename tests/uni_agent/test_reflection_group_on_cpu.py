@@ -194,7 +194,8 @@ class StubReflector:
 
 
 def _step(idx):
-    return types.SimpleNamespace(step_idx=idx, response="r", tool_results=[], exit_reason="turn_done", done=False)
+    return types.SimpleNamespace(step_idx=idx, response="r", tool_results=[], exit_reason="turn_done", done=False,
+                                 format_error="")
 
 
 def attempt(tmp_path, name, reward, log, size=3):
