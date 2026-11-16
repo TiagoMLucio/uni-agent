@@ -22,6 +22,7 @@ from uni_agent.reflection import chatgpt_plan
 from uni_agent.reflection.base import (OVER_BUDGET, AbstractReflector, BaseReflectionConfig, ReflectionFailed,
                                       neutralised_atomic)
 from uni_agent.reflection.facts import attempt_facts, patch_view
+from uni_agent.reward.diagnostic_feedback import shrink_feedback
 from uni_agent.reflection.pipeline import CallSpec, PipelineReflectionConfig, _fields
 from uni_agent.reflection.registry import register_reflector
 from uni_agent.tracing import register_langfuse_op, rollout_trace_op, rollout_trace_span
@@ -38,7 +39,8 @@ NO_DIGEST = "(none)"
 #: ``{success}`` is one successful attempt of the failure's task: its reasoning whole (a runaway turn cut to its first
 #: and last characters), each tool call's first lines, each output's first and last lines, its patch capped
 SUCCESS_THOUGHT_CHARS = (8000, 4000)
-#: the ladder's step that cuts the calls (the last one) also shortens the passing attempt's reasoning and the feedback
+#: the ladder's step that cuts the calls (the last one) also shortens the passing attempt's reasoning and compacts the
+#: feedback by whole failure records (never mid-record; feedback it cannot compact stays whole)
 LAST_STEP_THOUGHT_CHARS = (2000, 1000)
 LAST_STEP_FEEDBACK_CHARS = 80_000
 SUCCESS_CALL_LINES = 3
@@ -427,7 +429,7 @@ class ApiReflector(AbstractReflector):
             values["digest"] = digest or NO_DIGEST
         last_step = {}
         if values["feedback"] != "(not available)":
-            last_step["feedback"] = fence(self._clip(feedback, LAST_STEP_FEEDBACK_CHARS))
+            last_step["feedback"] = fence(shrink_feedback(feedback, LAST_STEP_FEEDBACK_CHARS))
         if "success" in _fields(first.user):
             values["success"] = self._render_success(success, gold)
             last_step["success"] = self._render_success(success, gold, LAST_STEP_THOUGHT_CHARS)

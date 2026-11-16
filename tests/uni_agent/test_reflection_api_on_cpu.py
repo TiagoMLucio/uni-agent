@@ -11,6 +11,7 @@ import pytest
 
 from uni_agent.reflection.api import ApiReflector, compact_call, compact_output, labelled_turn, unseen_names
 from uni_agent.reflection.base import ReflectionFailed
+from uni_agent.reward.diagnostic_feedback import render_diagnostic
 
 TURNS = [
     {"step": 0, "response": "Let me look.\n<tool_call>\n<function=execute_bash>\n<parameter=command>\ncat a.py\n"
@@ -209,13 +210,20 @@ def test_the_last_step_also_shortens_the_passing_attempt_and_the_feedback(monkey
         {"id": "compare", "system": "sys", "parse": "compared_notes", "user": "{turns}|{success}|{feedback}"},
         {"id": "reference", "system": "sys", "parse": "reference_notes", "user": "{turns}|{gold}"}])
     success = {"turns": [{"step": 1, "response": "q" * 20_000 + "</think>", "tools": []}], "agent_patch": ""}
-    r = ApiReflector(Policy(max_model_len=27_000), cfg)
-    hints = asyncio.run(r.reflect_trajectory(task=TASK, turns=TURNS, gold="", feedback="f" * 100_000, agent_patch="",
+    names = [f"test_{i}" for i in range(40)]
+    graded = {"eval_completed": True, "resolved": False, "eval_report": {"found_eval_status": True, "test_status": {
+        "FAIL_TO_PASS": {"failure": names, "success": []}, "PASS_TO_PASS": {"failure": [], "success": []}}}}
+    events = [{"nodeid": n, "phase": "call", "outcome": "failed", "text": "E AssertionError: " + "x" * 3_000} for n in names]
+    feedback = render_diagnostic(graded, {"events": events, "complete": True}, max_chars=500_000)
+    assert len(feedback) > 100_000
+    r = ApiReflector(Policy(max_model_len=26_000), cfg)
+    hints = asyncio.run(r.reflect_trajectory(task=TASK, turns=TURNS, gold="", feedback=feedback, agent_patch="",
                                              success=success))
     user = seen[0]["input"]
     assert hints == {1: "ok"} and r.call_metrics()["reflect_rung"] == 2, "only the last step fits"
     assert user.count("q") == 3_000 and "characters of reasoning cut" in user
-    assert 79_000 < user.count("f") < 80_100 and "chars elided" in user, "the feedback cut to 80,000 chars"
+    assert "details omitted" in user and "chars elided" not in user and len(user) < 90_000, \
+        "the feedback compacted by whole failure records, not cut"
 
 
 def test_context_error_moves_to_the_next_step(monkeypatch):
