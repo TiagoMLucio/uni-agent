@@ -5,6 +5,7 @@ it misses is mechanical: whether anything had been run before the first edit, wh
 repeated verbatim, whether a submit followed any passing check at all.
 """
 
+import difflib
 import re
 
 from uni_agent.interaction.behaviour import EDIT_CMDS, edit_command, edit_path, is_source_path
@@ -74,6 +75,48 @@ def _changed_lines(block: str) -> int:
     return sum(1 for line in block.split("\n") if line[:1] in "+-" and not line.startswith(("+++", "---")))
 
 
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_PARTS = re.compile(r"^@@ -(\d+)((?:,\d+)?) \+(\d+)((?:,\d+)?) @@")
+
+
+def _shift_hunk(header: str, old_from: int, new_from: int) -> str:
+    """A hunk header of a diff taken over one hunk's lines, renumbered to the file's lines."""
+    m = _HUNK_PARTS.match(header)
+    return f"@@ -{int(m[1]) + old_from - 1}{m[2]} +{int(m[3]) + new_from - 1}{m[4]} @@{header[m.end():]}"
+
+
+def _without_line_end_changes(block: str) -> str:
+    """A file's diff with the lines that changed only at their end (trailing whitespace, line endings) left out,
+    saying how many: an editor that rewrites a file's line endings turns a three-line fix into a whole-file hunk."""
+    lines = block.split("\n")
+    first = next((i for i, line in enumerate(lines) if _HUNK_HEADER.match(line)), None)
+    if first is None:
+        return block
+    out, hidden, hunk = lines[:first], 0, []
+    for line in lines[first:] + ["@@ end"]:
+        if (_HUNK_HEADER.match(line) or line == "@@ end") and hunk:
+            start = _HUNK_HEADER.match(hunk[0])
+            body = [b for b in hunk[1:] if not b.startswith("\\")]
+            old = [b[1:].rstrip() for b in body if b[:1] in ("-", " ", "")]
+            new = [b[1:].rstrip() for b in body if b[:1] in ("+", " ", "")]
+            rebuilt = list(difflib.unified_diff(old, new, lineterm="", n=3))[2:]
+            changed = sum(1 for b in body if b[:1] in "+-")
+            kept = sum(1 for b in rebuilt if b[:1] in "+-")
+            # only a rewrite: an ordinary diff keeps git's hunks even when a few of its lines differ only at the end
+            if changed - kept >= max(20, changed // 2):
+                hidden += changed - kept
+                out += [_shift_hunk(b, int(start[1]), int(start[2])) if _HUNK_HEADER.match(b) else b for b in rebuilt]
+            else:
+                out += hunk
+            hunk = []
+        if line != "@@ end":
+            hunk.append(line)
+    if hidden:
+        out.append(f"[{hidden} changed lines of this file differ only in trailing whitespace or line endings: "
+                   "not shown]")
+    return "\n".join(out)
+
+
 def created_source(path: str) -> bool:
     """A file the agent created that reads as part of the package rather than a script, a test,
     a note, a copy of another file or build output."""
@@ -98,7 +141,7 @@ def patch_view(agent_patch: str, reference: str = "") -> str:
         elif created and path not in created_also and not created_source(path):
             listed.append((path, _changed_lines(block)))
         else:
-            shown.append(block)
+            shown.append(_without_line_end_changes(block))
     parts = ["\n".join(shown) if shown else "(no change to an existing file)"]
     if listed:
         by_dir: dict[str, list[tuple[str, int]]] = {}

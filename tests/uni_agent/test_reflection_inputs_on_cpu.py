@@ -90,3 +90,20 @@ def test_patch_view_of_scratch_only_says_no_existing_file_changed():
 
     view = patch_view(_block_for("reproduce_issue.py", 4, "created"))
     assert view.startswith("(no change to an existing file)")
+
+
+def test_patch_view_leaves_out_lines_that_changed_only_at_their_end():
+    """A file rewritten with new line endings is one whole-file hunk; the view shows the real change, numbered as in
+    the file, and says how many lines it left out."""
+    from uni_agent.reflection.facts import patch_view
+
+    old = [f"line {i}" for i in range(1, 41)]
+    new = [line for line in old]
+    new[19] = "line 20 changed"
+    body = "".join(f"-{line}\r\n" for line in old) + "".join(f"+{line}\n" for line in new)
+    patch = f"diff --git a/pkg/core.py b/pkg/core.py\n--- a/pkg/core.py\n+++ b/pkg/core.py\n@@ -1,40 +1,40 @@\n{body}"
+    view = patch_view(patch)
+    assert "@@ -17,7 +17,7 @@\n line 17\n line 18\n line 19\n-line 20\n+line 20 changed\n line 21" in view
+    assert "[78 changed lines of this file differ only in trailing whitespace or line endings: not shown]" in view
+    plain = _block_for("pkg/core.py", 3)
+    assert patch_view(plain) == plain.rstrip("\n"), "a diff without such lines is shown as it was"
