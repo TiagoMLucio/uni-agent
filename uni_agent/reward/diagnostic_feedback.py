@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import gzip
 import hashlib
+import heapq
 import json
 import re
 import shlex
@@ -1122,35 +1123,65 @@ def render_diagnostic(result: dict, data: dict, *, max_chars=80000, neighbors=10
         omitted = _omitted_output([entries[i] for i in order if i not in selection])
         return "\n\n".join(filter(None, ["\n".join(summary), DETAILS if blocks else "", *blocks, omitted, END]))
 
-    chosen = {}
-    text = compose(chosen)
-    if len(text) > max_chars:
+    if len(compose({})) > max_chars:
         return _limited_output(summary, [entries[i] for i in order], max_chars, data, neighbors)
-
-    def take(candidate):
-        nonlocal chosen, text
-        proposal = compose(candidate)
-        if len(proposal) <= max_chars:
-            chosen, text = candidate, proposal
-            return True
-        return False
-
-    # Every test in full when it fits.
-    if take({i: True for i in order}):
+    text = compose({i: True for i in order})
+    if len(text) <= max_chars:
         return text
-    # Else one record per distinct failure, full or else without source windows; else as many full
-    # records as fit, startup and collection errors first, then the smallest. Every other test then
-    # gets a short record while they fit, the rest are named; with no full record fitting, that
-    # leaves as many short records as fit.
-    if not (take({i: True for i in representatives}) or take({i: False for i in representatives})):
-        def full_size(i):
-            return len(_render_entry(entries[i], data, True, neighbors, {"values": {}, "frames": {}, "sources": set()}))
 
-        for i in sorted(representatives, key=lambda i: (priority(i), full_size(i))):
-            take({**chosen, i: True})
+    # Each test steps down from its full record to one without source windows, to its key frames
+    # where that is smaller, to its name, one step at a time: first the tests failing like one shown
+    # before them, then the regressions, the target tests, startup and collection errors; within
+    # each, the largest record first.
+    def size(i, level):
+        return len(_render_entry(entries[i], data, level, neighbors, {"values": {}, "frames": {}, "sources": set()}))
+
+    first = set(representatives)
+    chains, heap = {}, []
     for i in order:
-        if i not in chosen:
-            take({**chosen, i: "summary"})
+        chain, sizes = [True], [size(i, True)]
+        for level in (False, "summary"):
+            if (s := size(i, level)) < sizes[-1]:
+                chain.append(level)
+                sizes.append(s)
+        chains[i] = (chain, sizes)
+        heap.append((i in first, -priority(i)[0], -sizes[0], i, 0))
+    heapq.heapify(heap)
+    steps = []
+    while heap:
+        shown, kind, _, i, at = heapq.heappop(heap)
+        steps.append((i, at + 1))
+        chain, sizes = chains[i]
+        if at + 1 < len(chain):
+            heapq.heappush(heap, (shown, kind, -sizes[at + 1], i, at + 1))
+
+    def lowered(k):
+        at = {i: 0 for i in order}
+        for i, step in steps[:k]:
+            at[i] = step
+        return {i: chains[i][0][a] for i, a in at.items() if a < len(chains[i][0])}
+
+    # the fewest steps that fit; every test named fits, as checked above
+    low, high = 1, len(steps)
+    while low < high:
+        middle = (low + high) // 2
+        if len(compose(lowered(middle))) <= max_chars:
+            high = middle
+        else:
+            low = middle + 1
+    chosen = lowered(high)
+    text = compose(chosen)
+    # the last step can free more than it had to (a large record named to save a few lines): that room
+    # goes back to the tests lowered, the most important first, wherever their next record up fits
+    for i in sorted(order, key=lambda i: (i not in first, priority(i)[0])):
+        chain, sizes = chains[i]
+        at = chain.index(chosen[i]) if i in chosen else len(chain)
+        named = len("- " + _entry_description(entries[i])) + 1
+        while at > 0 and sizes[at - 1] - (sizes[at] if at < len(chain) else named) <= max_chars - len(text):
+            proposal = compose({**chosen, i: chain[at - 1]})
+            if len(proposal) > max_chars:
+                break
+            chosen, text, at = {**chosen, i: chain[at - 1]}, proposal, at - 1
     return text
 
 

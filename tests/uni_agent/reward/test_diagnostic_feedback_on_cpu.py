@@ -975,41 +975,54 @@ def test_ambiguous_quoted_feedback_does_not_authorize_removing_prompt_components
     assert fit_message_feedback(messages, 100) == messages
 
 
-def test_one_full_record_per_failure_then_short_records_then_names():
-    from uni_agent.reward.diagnostic_feedback import BLOCK_HEADER, SUMMARY_NOTE
+def _own_source_case(failures):
+    """One test per (node, kind, path) failure, each frame in a source file of its own."""
+    events, sources = [], {}
+    for node, kind, path in failures:
+        sources[node] = {"text": "\n".join(f"    line_{k} = compute({k})  # {'c' * 50}" for k in range(1, 31))}
+        frame = {"path": path, "line": 15, "function": "run", "statement": "line_15 = compute(15)",
+                 "values": {"x": f"'{node}'"}, "source": node, "start": 1, "end": 30, "repo": True}
+        events.append({"nodeid": node, "phase": "call", "outcome": "failed",
+                       "exception": {"type": kind, "message": "m", "frames": [frame]}})
+    return {"events": events, "sources": sources, "complete": True}
 
-    def event(node, kind, message):
-        frame = {"path": "pkg/mod.py", "line": 7, "function": "pick", "statement": "return items[idx]",
-                 "values": {"items": "[1, 2]", "idx": "3", "table": f"'{node}" + "x" * 1500 + "'"}}
-        return {"nodeid": node, "phase": "call", "outcome": "failed",
-                "exception": {"type": kind, "message": message, "frames": [frame]}}
 
-    same = [f"test_same_{i}" for i in range(6)]
-    events = [event(n, "IndexError", "list index out of range") for n in same]
-    events.append(event("test_other", "KeyError", "'k'"))
-    data = {"events": events, "complete": True}
-    nodes = same + ["test_other"]
+def _code_shown(text):
+    """Each shown test, and whether its record keeps its source lines."""
+    from uni_agent.reward.diagnostic_feedback import BLOCK_HEADER
 
-    def blocks(text):
-        heads = list(BLOCK_HEADER.finditer(text))
-        return {h[1].split(" (")[0]: text[h.start():(heads[k + 1].start() if k + 1 < len(heads) else len(text))]
-                for k, h in enumerate(heads)}
+    heads = list(BLOCK_HEADER.finditer(text))
+    return {h[1].split(" (")[0]: bool(re.search(r"(?m)^[> ]*\d+: ", text[h.start():(
+        heads[k + 1].start() if k + 1 < len(heads) else len(text))])) for k, h in enumerate(heads)}
 
-    full = render_diagnostic(result(nodes), data, max_chars=10**9)
-    assert SUMMARY_NOTE not in full and OMISSIONS not in full
-    # one test per failure stays in full, the tests failing the same way turn short
-    second = render_diagnostic(result(nodes), data, max_chars=len(full) - 1)
-    shown = blocks(second)
-    assert SUMMARY_NOTE not in shown["test_same_0"] and SUMMARY_NOTE not in shown["test_other"]
-    assert all(SUMMARY_NOTE in shown[n] for n in same[1:]) and OMISSIONS not in second
-    # then names, while the representatives keep their full records
-    third = render_diagnostic(result(nodes), data, max_chars=len(second) - 200)
-    shown = blocks(third)
-    assert OMISSIONS in third and SUMMARY_NOTE not in shown["test_same_0"] and "test_other" in shown
-    # a short record per failure when even one full record each does not fit
-    reps_short = render_diagnostic(result(nodes), data, max_chars=len(full) // 6)
-    shown = blocks(reps_short)
-    assert {"test_same_0", "test_other"} <= set(shown) and all(SUMMARY_NOTE in b for b in shown.values())
+
+def test_tests_step_down_one_at_a_time_the_least_important_first():
+    data = _own_source_case([("t_a", "TypeError", "pkg/a.py"), ("t_b", "TypeError", "pkg/a.py"),
+                             ("r_c", "KeyError", "pkg/c.py")])
+    graded = result(fail=["t_a", "t_b"], regressions=["r_c"])
+    full = render_diagnostic(graded, data, max_chars=10**9)
+    assert _code_shown(full) == {"t_a": True, "t_b": True, "r_c": True}
+    # just over: only the test failing like one shown before loses its source lines
+    assert _code_shown(render_diagnostic(graded, data, max_chars=len(full) - 1)) == {
+        "t_a": True, "t_b": False, "r_c": True}
+    # as the budget shrinks: the duplicate loses its source lines first, then the regression, then the target test
+    lost = {}
+    for budget in range(len(full), 300, -10):
+        shown = _code_shown(render_diagnostic(graded, data, max_chars=budget))
+        for node in ("t_a", "t_b", "r_c"):
+            if not shown.get(node):
+                lost.setdefault(node, budget)
+    assert lost["t_b"] > lost["r_c"] > lost["t_a"]
+
+
+def test_a_feedback_just_over_the_cap_keeps_the_source_lines_of_all_but_one_test():
+    failures = [(f"t_{g}", f"Error{g}", f"pkg/m{g}.py") for g in range(12)]
+    data = _own_source_case(failures)
+    graded = result(fail=[f"t_{g}" for g in range(4)], regressions=[f"t_{g}" for g in range(4, 12)])
+    full = render_diagnostic(graded, data, max_chars=10**9)
+    shown = _code_shown(render_diagnostic(graded, data, max_chars=len(full) - 300))
+    assert len(shown) == 12 and sum(not code for code in shown.values()) == 1
+    assert all(shown[f"t_{g}"] for g in range(4)), "a regression loses its lines before any target test"
 
 
 @pytest.mark.parametrize("inherited", [None, "/repo/src"])
@@ -1033,8 +1046,10 @@ def test_a_target_test_keeps_its_record_before_a_regression():
     """When one detailed record fits, it is the target test's even when a regression's is smaller: the fix is judged
     on the target tests. A target record that cannot fit at all leaves the room to the regression."""
     events = [
-        {"nodeid": "tests/test_a.py::test_old", "phase": "call", "outcome": "failed", "text": "E KeyError: " + "r" * 2000},
-        {"nodeid": "tests/test_a.py::test_new", "phase": "call", "outcome": "failed", "text": "E ValueError: " + "t" * 3000},
+        {"nodeid": "tests/test_a.py::test_old", "phase": "call", "outcome": "failed",
+         "text": "E KeyError: " + "r" * 2000},
+        {"nodeid": "tests/test_a.py::test_new", "phase": "call", "outcome": "failed",
+         "text": "E ValueError: " + "t" * 3000},
     ]
     data = {"events": events, "complete": True}
     graded = result(fail=["tests/test_a.py::test_new"], regressions=["tests/test_a.py::test_old"])
