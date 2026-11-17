@@ -210,7 +210,8 @@ def test_the_ladder_cuts_only_the_failed_attempt(monkeypatch):
                               include_agent_patch=False, calls=[
         {"id": "compare", "system": "sys", "parse": "compared_notes", "user": "{turns}|{success}|{feedback}"},
         {"id": "reference", "system": "sys", "parse": "reference_notes", "user": "{turns}|{gold}"}])
-    write = ("Write it.</think>\n<tool_call>\n<function=str_replace_editor>\n<parameter=command>\ncreate\n</parameter>\n"
+    write = ("Write it.</think>\n<tool_call>\n<function=str_replace_editor>\n"
+             "<parameter=command>\ncreate\n</parameter>\n"
              "<parameter=path>\n/a.py\n</parameter>\n<parameter=file_text>\n" + "w" * 20_000 + "\n</parameter>\n"
              "</function>\n</tool_call>")
     turns = [{"step": 1, "response": write, "tools": [{"observation": "File created successfully at: /a.py"}]}]
@@ -223,6 +224,39 @@ def test_the_ladder_cuts_only_the_failed_attempt(monkeypatch):
     assert hints == {1: "ok"} and r.call_metrics()["reflect_rung"] == 2, "only the step that cuts the calls fits"
     assert user.count("w") < 10_000 and "chars elided" in user, "the failed attempt's call is cut"
     assert "q" * 9_000 in user and feedback in user, "the passing attempt and the feedback arrive whole"
+
+
+def test_an_edit_confirmation_drops_its_echo_once_the_ladder_cuts_outputs():
+    cfg = ApiReflector.Config(name="openai", model="gpt-6-luna",
+                              calls=[{"id": "luna", "system": "sys", "parse": "hints", "user": "{turns}"}])
+    echo = ("Observation:\nThe file /a.py has been edited. "
+            "Here's the result of running `cat -n` on a snippet of /a.py:\n     1\tx = 1\n     2\ty = 2\n"
+            "Review the changes and make sure they are as expected. Edit the file again if necessary.\n"
+            "Warning: this edit introduced a Python syntax error: bad indent")
+    turns = [{"step": 1, "response": "Edit.</think>", "tools": [{"observation": echo}]}]
+    r = ApiReflector(Policy(), cfg)
+    assert echo in r._render_attempt(turns, cfg.max_observation_chars, None), "the first step shows it whole"
+    short = r._render_attempt(turns, cfg.max_observation_chars - 1, None)
+    assert short.endswith("The file /a.py has been edited. [the 2 edited lines it echoed: not shown]\n"
+                          "Warning: this edit introduced a Python syntax error: bad indent")
+
+
+def test_a_comparison_that_fits_nowhere_is_written_from_the_reference_fix(monkeypatch):
+    seen = []
+    note = {"turn": 1, "quote": "q", "reason": "r", "note": "ok"}
+    monkeypatch.setitem(sys.modules, "openai", fake_openai(
+        [json.dumps({"failure": "f", "notes": [note], "no_note_reason": ""})], seen, ()))
+    cfg = ApiReflector.Config(name="openai", model="gpt-6-luna", enabled=True, max_output_tokens=2_000,
+                              include_agent_patch=False, calls=[
+        {"id": "compare", "system": "sys", "parse": "compared_notes", "user": "{turns}|{success}|{feedback}"},
+        {"id": "reference", "system": "sys", "parse": "reference_notes", "user": "{turns}|{gold}|{feedback}"}])
+    success = {"turns": [{"step": 1, "response": "q" * 9_000 + "</think>", "tools": []}], "agent_patch": ""}
+    r = ApiReflector(Policy(max_model_len=3_000), cfg)
+    gold = "diff --git a/a.py b/a.py\n+fixed"
+    hints = asyncio.run(r.reflect_trajectory(task=TASK, turns=TURNS, gold=gold, feedback="1 failed", agent_patch="",
+                                             success=success))
+    assert hints == {1: "ok"} and r.call_metrics()["reflect_reference_fallback"] == 1
+    assert len(seen) == 1 and "+fixed" in seen[0]["input"] and "q" * 100 not in seen[0]["input"]
 
 
 def test_context_error_moves_to_the_next_step(monkeypatch):

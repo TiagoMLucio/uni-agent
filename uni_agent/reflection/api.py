@@ -83,6 +83,11 @@ TOOL_CALL = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
 FUNCTION = re.compile(r"<function=([^>\n]*)>(.*?)(?:</function>|$)", re.S)
 PARAMETER = re.compile(r"<parameter=([^>\n]*)>\n?(.*?)\n?</parameter>", re.S)
 MARKUP = re.compile(r"</?(?:tool_call|think)>|<function=|</function>|<parameter=")
+#: the editor's confirmation of an edit, which echoes the edited lines; any warning after it is kept
+EDIT_ECHO = re.compile(r"(The file \S+ has been edited\.) "
+                       r"Here's the result of running `cat -n` on a snippet of [^\n]*:\n(.*?)\n"
+                       r"Review the changes and make sure they are as expected[^\n]*?"
+                       r"Edit the file again if necessary\.", re.S)
 ISSUE = re.compile(r"<issue_description>(.*?)</issue_description>", re.S)
 #: what a hint may cite by name: every identifier in backticks, and bare dotted paths, snake_case, CamelCase
 QUOTED = re.compile(r"`([^`\n]+)`")
@@ -435,7 +440,21 @@ class ApiReflector(AbstractReflector):
                 return self._ask(client, BadRequestError, RateLimitError, call, render, use, deadline)
 
             if first.parse != "placement":
-                return await ask(first, render_user, lambda text: self._use_hints(text, turns, task, first.parse)) or {}
+                try:
+                    return await ask(first, render_user,
+                                     lambda text: self._use_hints(text, turns, task, first.parse)) or {}
+                except ReflectionFailed as exc:
+                    # a comparison too long at every step is written from the reference fix, which is far shorter
+                    if not (cfg.reads_successes and first is cfg.trace_calls[0] and "over budget" in str(exc)):
+                        raise
+                self._counts["reflect_reference_fallback"] += 1
+                reference = cfg.trace_calls[1]
+
+                def render_reference(obs_cap, resp_cap):
+                    return reference.user.format(**values, turns=self._render_attempt(turns, obs_cap, resp_cap))
+
+                return await ask(reference, render_reference,
+                                 lambda text: self._use_hints(text, turns, task, reference.parse)) or {}
             placed = await ask(first, render_user, lambda text: self._use_placement(text, turns))
             if not placed or placed["turn"] is None:
                 return {}
@@ -718,7 +737,7 @@ class ApiReflector(AbstractReflector):
     def call_metrics(self) -> dict[str, float]:
         out = {**super().call_metrics(), **{key: float(self._counts[key]) for key in (
             *USAGE, "reflect_leaky_hints", "reflect_rate_limited", "reflect_unsafe_hints", "reflect_plan_calls",
-            "reflect_plan_backup_calls", "reflect_plan_fallbacks", "reflect_plan_waits")}}
+            "reflect_plan_backup_calls", "reflect_plan_fallbacks", "reflect_plan_waits", "reflect_reference_fallback")}}
         # only the trajectory that wrote its task's digest reports how many attempts it read
         if self._counts["reflect_digest_attempts"]:
             out["reflect_digest_attempts"] = float(self._counts["reflect_digest_attempts"])
@@ -791,10 +810,15 @@ class ApiReflector(AbstractReflector):
                 "Final result of the successful attempt:\n" + patch)
 
     def _render_attempt(self, turns: list[dict], obs_cap: int | None, resp_cap: int | None) -> str:
+        # once the ladder cuts outputs, an edit's confirmation keeps its first sentence and any warning after it
+        short_echo = obs_cap is not None and obs_cap < self.config.max_observation_chars
         parts = []
         for turn in turns:
             output = ("\n".join(t["observation"] or "" for t in turn["tools"]) if turn["tools"]
                       else turn.get("format_error") or "(no tool call)")
+            if short_echo:
+                output = EDIT_ECHO.sub(lambda m: f"{m[1]} [the {m[2].count(chr(10)) + 1} edited line"
+                                                 f"{'s' if chr(10) in m[2] else ''} it echoed: not shown]", output)
             shown = labelled_turn(self._clip_turn(raw_turn(turn["response"]), resp_cap))
             parts.append(f"### Turn {turn['step']}\n{shown}\n\n"
                          f"### Output of turn {turn['step']}\n{self._clip(output, obs_cap)}")
