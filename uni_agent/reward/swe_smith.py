@@ -33,6 +33,7 @@ from swebench.harness.constants import (
     ResolvedStatus,
 )
 from swebench.harness.grading import get_resolution_status
+from swerex.exceptions import CommandTimeoutError
 from swesmith.constants import GIT_APPLY_CMDS, TEST_OUTPUT_END, TEST_OUTPUT_START
 from swesmith.harness.grading import get_eval_tests_report
 from swesmith.profiles import registry
@@ -40,8 +41,10 @@ from swesmith.profiles import registry
 from uni_agent.async_logging import get_logger
 from uni_agent.interaction import AgentEnv
 from uni_agent.reward.base import (
+    NO_REPOSITORY,
     PATCH_EXTRACT_OK,
     AbstractRewardSpec,
+    NothingToGrade,
     empty_patch_flag,
     patch_extract_command,
     read_patch,
@@ -209,6 +212,8 @@ class SWESmithRewardSpec(AbstractRewardSpec):
         """
         result = {
             "eval_completed": False,
+            "eval_timed_out": False,
+            "repo_missing": False,
             "eval_execution_time": None,
             "eval_report": None,
             "resolved": False,
@@ -241,7 +246,10 @@ class SWESmithRewardSpec(AbstractRewardSpec):
             except Exception as e:
                 # None, not "": an extraction that failed is not the agent changing nothing
                 patch = None
-                result["eval_error"] = f"patch harvest failed: {type(e).__name__}: {e}"
+                if NO_REPOSITORY.search(str(e)):
+                    result.update(repo_missing=True)
+                else:
+                    result["eval_error"] = f"patch harvest failed: {type(e).__name__}: {e}"
             if patch_span is not None:
                 patch_span.update(
                     output=trace_clip(patch, TRACE_PATCH_CHARS),
@@ -264,6 +272,8 @@ class SWESmithRewardSpec(AbstractRewardSpec):
         try:
             if result.get("eval_error"):
                 raise RuntimeError(result["eval_error"])
+            if result.get("repo_missing"):
+                raise NothingToGrade
             with rollout_trace_span("eval_env_setup", metadata={"isolate": self.isolate}) as env_span:
                 if self.isolate:
                     env_config = kwargs.get("env_config") or self.env_config
@@ -291,36 +301,48 @@ class SWESmithRewardSpec(AbstractRewardSpec):
 
             with rollout_trace_span("tests", input={"test_command": test_command}) as tests_span:
                 execution_t0 = time.perf_counter()
-                output = await eval_env.communicate(
-                    f"bash {eval_script_container}",
-                    timeout=self.eval_timeout,
-                    check="ignore",
-                )
+                try:
+                    output = await eval_env.communicate(
+                        f"bash {eval_script_container}",
+                        timeout=self.eval_timeout,
+                        check="ignore",
+                    )
+                except CommandTimeoutError:
+                    output = None
                 result["eval_execution_time"] = time.perf_counter() - execution_t0
+                if output is None:
+                    # the tests finish well within the limit without the prediction: a run past it is the prediction's
+                    output = ""
+                    result.update(eval_completed=True, eval_timed_out=True, eval_timeout=self.eval_timeout)
+                    self.logger.info(f"Eval timed out after {self.eval_timeout} s: graded unresolved")
+                else:
+                    # Strip ANSI escapes / carriage returns before parsing.
+                    output = re.sub(r"\x1b\[[0-9;]*m|\r", "", output)
 
-                # Strip ANSI escapes / carriage returns before parsing.
-                output = re.sub(r"\x1b\[[0-9;]*m|\r", "", output)
-
-                eval_report = self._get_eval_report(output)
-                result["eval_report"] = eval_report
-                self.logger.info(f"Eval report: {eval_report}")
-                result["resolved"] = eval_report["resolved"]
-                result["eval_completed"] = True
-                if not eval_report["found_eval_status"] and APPLY_PATCH_FAIL in output:
-                    result["patch_apply_failed"] = True
+                    eval_report = self._get_eval_report(output)
+                    result["eval_report"] = eval_report
+                    self.logger.info(f"Eval report: {eval_report}")
+                    result["resolved"] = eval_report["resolved"]
+                    result["eval_completed"] = True
+                    if not eval_report["found_eval_status"] and APPLY_PATCH_FAIL in output:
+                        result["patch_apply_failed"] = True
                 if tests_span is not None:
                     tests_span.update(
                         output={
-                            "eval_report": clip_eval_report(eval_report),
+                            "eval_report": clip_eval_report(result["eval_report"]) if result["eval_report"] else None,
                             "stdout": trace_clip(output, TRACE_TEST_OUTPUT_CHARS),
                         },
                         metadata={
                             "resolved": result["resolved"],
                             "eval_execution_time": result["eval_execution_time"],
+                            "eval_timed_out": result["eval_timed_out"],
                             "patch_apply_failed": result.get("patch_apply_failed", False),
                             "stdout_chars": len(output),
                         },
                     )
+        except NothingToGrade:
+            result["eval_completed"] = True
+            self.logger.info("The repository lost its git metadata: no prediction to grade, graded unresolved")
         except Exception as e:
             self.logger.error(f"Failed to evaluate: {e}")
             result["eval_completed"] = False
@@ -368,6 +390,9 @@ class SWESmithRewardSpec(AbstractRewardSpec):
             except Exception as e:
                 self.logger.error(f"Failed to extract the agent patch for the reflector: {e}")
                 extra_info["agent_patch"] = ""
+        if result.get("eval_error"):
+            # the rollout dump keeps it: a trajectory masked for its grading names why
+            extra_info["eval_error"] = result["eval_error"]
         if extra_info:
             result["reward_extra_info"] = extra_info
         # graded prediction, for the trace outcome only: kept out of reward_extra_info

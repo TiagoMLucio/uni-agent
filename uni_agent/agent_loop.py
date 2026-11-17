@@ -196,6 +196,9 @@ def reward_metrics(reward_result: dict, source_edited: float) -> dict[str, float
         "eval_completed": float(bool(reward_result.get("eval_completed", True))),
         "patch_apply_failed": float(bool(reward_result.get("patch_apply_failed", False))),
     }
+    for flag in ("eval_timed_out", "repo_missing"):
+        if flag in reward_result:
+            out[AGENT_METRIC_PREFIX + flag] = float(bool(reward_result[flag]))
     if "empty_patch" in reward_result:
         out["empty_patch"] = float(bool(reward_result["empty_patch"]))
         # source was edited and none of it reached the graded patch: scored as an ordinary

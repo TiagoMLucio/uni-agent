@@ -1018,6 +1018,12 @@ def render_diagnostic(result: dict, data: dict, *, max_chars=80000, neighbors=10
     summary = [START, f"Evaluation {state}. Task {'resolved' if result.get('resolved') else 'not resolved'}."]
     if patch is not None and not patch.strip():
         summary.append("Submission: no code changes (empty patch).")
+    if result.get("eval_timed_out"):
+        summary.append(f"Test run stopped: it did not finish within the time limit of {result.get('eval_timeout')} "
+                       "seconds. With the reference fix the same tests finish well within it.")
+    if result.get("repo_missing"):
+        summary.append("Nothing graded: the repository or its git metadata (.git) was gone when the changes were "
+                       "collected, so no patch could be taken from it.")
     if result.get("eval_error"):
         summary.append("Evaluation error: " + str(result["eval_error"]))
     discarded = set(context.get("restored_test_files", [])) | set(context.get("dropped_student_files", []))

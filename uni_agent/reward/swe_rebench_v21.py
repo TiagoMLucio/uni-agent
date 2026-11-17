@@ -20,11 +20,15 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
+from swerex.exceptions import CommandTimeoutError
+
 from uni_agent.async_logging import get_logger
 from uni_agent.interaction import AgentEnv
 from uni_agent.reward.base import (
+    NO_REPOSITORY,
     PATCH_EXTRACT_OK,
     AbstractRewardSpec,
+    NothingToGrade,
     empty_patch_flag,
     patch_extract_command,
 )
@@ -175,7 +179,8 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
 
     @auto_await
     async def compute_reward(self, **kwargs) -> tuple[bool, dict]:
-        result = {"eval_completed": False, "eval_execution_time": None, "eval_report": None, "resolved": False}
+        result = {"eval_completed": False, "eval_timed_out": False, "repo_missing": False, "eval_execution_time": None,
+                  "eval_report": None, "resolved": False}
         instance_id = self.metadata["instance_id"]
         tests = dict(self.metadata["tests"])
         tests["test.sh"] = long_tracebacks(tests["test.sh"])
@@ -187,7 +192,10 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
                 patch = raw.decode("utf-8", errors="backslashreplace")
             except Exception as e:
                 raw, patch = b"", None
-                result["eval_error"] = f"patch harvest failed: {type(e).__name__}: {e}"
+                if NO_REPOSITORY.search(str(e)):
+                    result.update(repo_missing=True)
+                else:
+                    result["eval_error"] = f"patch harvest failed: {type(e).__name__}: {e}"
             if patch_span is not None:
                 patch_span.update(output=trace_clip(patch, TRACE_PATCH_CHARS), metadata={"chars": len(patch or "")})
         drop = withheld_files(patch or "", self.metadata.get("patch") or "", graded)
@@ -200,6 +208,8 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
         try:
             if result.get("eval_error"):
                 raise RuntimeError(result["eval_error"])
+            if result.get("repo_missing"):
+                raise NothingToGrade
             with rollout_trace_span("eval_env_setup", metadata={"isolate": self.isolate}) as env_span:
                 if self.isolate:
                     sibling = await self._start_sibling_env(kwargs.get("env_config") or self.env_config)
@@ -230,36 +240,49 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
 
             with rollout_trace_span("tests", input={"test_sh": trace_clip(tests["test.sh"], 2000)}) as tests_span:
                 t0 = time.perf_counter()
-                stdout = await eval_env.communicate(f"bash {script}", timeout=self.eval_timeout, check="ignore")
+                try:
+                    stdout = await eval_env.communicate(f"bash {script}", timeout=self.eval_timeout, check="ignore")
+                except CommandTimeoutError:
+                    stdout = None
                 result["eval_execution_time"] = time.perf_counter() - t0
-                stdout = re.sub(r"\x1b\[[0-9;]*m|\r", "", stdout)
-                result["verifier_stdout"] = stdout[-4000:]
-                if APPLY_PATCH_FAIL in stdout:
-                    result["patch_apply_failed"] = True
-                report = None
-                if not result.get("patch_apply_failed"):
-                    output = await self._read_or_empty(eval_env, f"{VERIFIER_DIR}/test_output.log")
-                    output = re.sub(r"\x1b\[[0-9;]*m|\r", "", output)
-                    raw = await self._read_or_empty(eval_env, f"{VERIFIER_DIR}/report.json")
-                    report = json.loads(raw) if raw.strip() else None
-                for marker in (TEST_PATCH_APPLY_FAILED, GRADER_PYTHON_UNAVAILABLE):
-                    if marker in stdout:
-                        result["eval_error"] = marker
-                eval_report = eval_report_from(report)
-                reward = (await self._read_or_empty(eval_env, f"{VERIFIER_DIR}/reward.txt")).strip()
-                # grade.py's verdict and test.sh's reward file must agree; a disagreement is not a pass
-                eval_report["resolved"] = eval_report["resolved"] and reward == "1"
-                result["eval_report"] = eval_report
-                result["resolved"] = eval_report["resolved"]
-                result["eval_completed"] = report is not None or bool(result.get("patch_apply_failed"))
+                if stdout is None:
+                    # the reference fix grades within a third of the limit: a run past it is the prediction's
+                    stdout = ""
+                    result.update(eval_completed=True, eval_timed_out=True, eval_timeout=self.eval_timeout)
+                    self.logger.info(f"Eval of {instance_id} timed out after {self.eval_timeout} s: graded unresolved")
+                else:
+                    stdout = re.sub(r"\x1b\[[0-9;]*m|\r", "", stdout)
+                    result["verifier_stdout"] = stdout[-4000:]
+                    if APPLY_PATCH_FAIL in stdout:
+                        result["patch_apply_failed"] = True
+                    report = None
+                    if not result.get("patch_apply_failed"):
+                        output = await self._read_or_empty(eval_env, f"{VERIFIER_DIR}/test_output.log")
+                        output = re.sub(r"\x1b\[[0-9;]*m|\r", "", output)
+                        raw = await self._read_or_empty(eval_env, f"{VERIFIER_DIR}/report.json")
+                        report = json.loads(raw) if raw.strip() else None
+                    for marker in (TEST_PATCH_APPLY_FAILED, GRADER_PYTHON_UNAVAILABLE):
+                        if marker in stdout:
+                            result["eval_error"] = marker
+                    eval_report = eval_report_from(report)
+                    reward = (await self._read_or_empty(eval_env, f"{VERIFIER_DIR}/reward.txt")).strip()
+                    # grade.py's verdict and test.sh's reward file must agree; a disagreement is not a pass
+                    eval_report["resolved"] = eval_report["resolved"] and reward == "1"
+                    result["eval_report"] = eval_report
+                    result["resolved"] = eval_report["resolved"]
+                    result["eval_completed"] = report is not None or bool(result.get("patch_apply_failed"))
                 if tests_span is not None:
                     tests_span.update(
-                        output={"eval_report": clip_eval_report(eval_report),
+                        output={"eval_report": result["eval_report"] and clip_eval_report(result["eval_report"]),
                                 "stdout": trace_clip(output or stdout, TRACE_TEST_OUTPUT_CHARS)},
                         metadata={"resolved": result["resolved"], "eval_execution_time": result["eval_execution_time"],
+                                  "eval_timed_out": result["eval_timed_out"],
                                   "patch_apply_failed": result.get("patch_apply_failed", False),
                                   "stdout_chars": len(output)},
                     )
+        except NothingToGrade:
+            result["eval_completed"] = True
+            self.logger.info(f"{instance_id} lost its git metadata: no prediction to grade, graded unresolved")
         except Exception as e:
             self.logger.error(f"Failed to evaluate {instance_id}: {e}")
             result["eval_completed"] = False
@@ -299,6 +322,9 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
             except Exception as e:
                 self.logger.error(f"Failed to extract the agent patch for the reflector: {e}")
                 extra_info["agent_patch"] = ""
+        if result.get("eval_error"):
+            # the rollout dump keeps it: a trajectory masked for its grading names why
+            extra_info["eval_error"] = result["eval_error"]
         if extra_info:
             result["reward_extra_info"] = extra_info
         result["patch"] = patch

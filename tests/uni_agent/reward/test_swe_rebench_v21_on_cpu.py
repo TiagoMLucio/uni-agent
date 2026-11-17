@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 import pytest
+from swerex.exceptions import CommandTimeoutError
 from uni_agent.reward import swe_rebench_v21 as v21
 
 TEST_SH = """#!/bin/bash
@@ -91,7 +92,7 @@ class FakeEnv:
         self.closed = True
 
 
-def run_spec(sibling, raw_patch, monkeypatch, **kwargs):
+def run_spec(sibling, raw_patch, monkeypatch, started=None, **kwargs):
     agent = FakeEnv()
     spec = v21.SWERebenchV21RewardSpec(
         run_id="t", env=agent, env_config={"deployment": {}},
@@ -101,9 +102,13 @@ def run_spec(sibling, raw_patch, monkeypatch, **kwargs):
     )
 
     async def extract(*args):
+        if isinstance(raw_patch, Exception):
+            raise raw_patch
         return raw_patch
 
     async def start(*args):
+        if started is not None:
+            started.append(True)
         return sibling
 
     monkeypatch.setattr(spec, "_extract_patch", extract)
@@ -166,6 +171,50 @@ def test_missing_report_is_not_completed(monkeypatch):
     _, resolved, result = run_spec(sibling, EDIT_FILE.encode(), monkeypatch)
     assert not resolved and not result["eval_completed"]
     assert result["eval_error"] == "TEST_PATCH_APPLY_FAILED"
+
+
+class HangingEnv(FakeEnv):
+    async def communicate(self, command, **kwargs):
+        if command.startswith("bash /tmp/swerebench_eval_"):
+            raise CommandTimeoutError(f"timeout after {kwargs['timeout']} seconds while running command {command!r}")
+        return await super().communicate(command, **kwargs)
+
+
+def test_a_test_run_past_the_limit_is_graded_unresolved_and_kept(monkeypatch):
+    sibling = HangingEnv(verifier_files(True, "1\n"))
+    _, resolved, result = run_spec(sibling, EDIT_FILE.encode(), monkeypatch, eval_timeout=300,
+                                   feedback={"enabled": True, "format": "diagnostic", "max_chars": 8000})
+    assert not resolved and result["eval_completed"] and result["eval_timed_out"] and sibling.closed
+    assert "eval_error" not in result and "eval_error" not in result["reward_extra_info"]
+    assert "did not finish within the time limit of 300 seconds" in result["reward_extra_info"]["feedback"]
+
+
+@pytest.mark.parametrize("printed, graded", [
+    ("fatal: not a git repository (or any of the parent directories): .git", True),
+    ("bash: cd: /werkzeug: No such file or directory", True),
+    ("bash: /tmp/.uniagent_gitattributes: No such file or directory", False),
+    ("fatal: unable to write new index file", False)])
+def test_only_a_repository_without_its_git_metadata_is_graded_when_no_patch_comes_back(monkeypatch, printed, graded):
+    sibling = FakeEnv(verifier_files(True, "1\n"))
+    spec_started = []
+    _, resolved, result = run_spec(sibling, RuntimeError(f"the extraction never reached the diff: {printed}"),
+                                   monkeypatch, eval_timeout=300, started=spec_started,
+                                   feedback={"enabled": True, "format": "diagnostic", "max_chars": 8000})
+    assert not resolved and result["eval_completed"] is graded and result["repo_missing"] is graded
+    assert not spec_started, "no sandbox is started for a grading that has nothing to run"
+    feedback = result["reward_extra_info"]["feedback"]
+    assert ("Nothing graded: the repository or its git metadata (.git) was gone" in feedback) is graded
+    assert ("eval_error" in result["reward_extra_info"]) is not graded
+
+
+def test_a_grading_that_breaks_before_the_tests_stays_masked_and_names_why(monkeypatch):
+    class BrokenEnv(FakeEnv):
+        async def write_file(self, path, content):
+            raise OSError("out of pty devices")
+
+    _, resolved, result = run_spec(BrokenEnv(), EDIT_FILE.encode(), monkeypatch, eval_timeout=300)
+    assert not resolved and not result["eval_completed"] and not result["eval_timed_out"]
+    assert result["reward_extra_info"]["eval_error"] == "OSError: out of pty devices"
 
 
 @pytest.mark.parametrize("fmt", ["legacy", "diagnostic"])

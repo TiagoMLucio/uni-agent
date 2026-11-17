@@ -1,6 +1,7 @@
 """Abstract base for reward specs."""
 
 import base64
+import re
 from abc import ABC, abstractmethod
 
 #: Echoed only when the whole extraction chain ran. The side session issues its command with
@@ -8,6 +9,12 @@ from abc import ABC, abstractmethod
 #: file whether or not the diff was ever reached: without this a failed extraction is read back
 #: as an empty patch, which is the agent changing nothing.
 PATCH_EXTRACT_OK = "__uniagent_patch_extract_ok__"
+#: what the extraction prints when the agent removed the repository or its git metadata: no prediction is left to grade
+NO_REPOSITORY = re.compile(r"not a git repository|cd: [^:\n]+: No such file or directory")
+
+
+class NothingToGrade(Exception):
+    """The trajectory left no prediction to run the tests on; it is graded unresolved, not masked."""
 
 
 def patch_extract_command(patch_file: str, diff_args: str = "", repo_dir: str = "/testbed") -> str:
