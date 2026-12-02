@@ -314,7 +314,7 @@ class ApiReflectionConfig(BaseReflectionConfig):
     reasoning_effort: str = "high"
     #: None is the OpenAI Responses API; a URL is an OpenAI-compatible Chat Completions endpoint there
     base_url: str | None = None
-    #: the environment variable holding the endpoint's key
+    #: the environment variable holding the endpoint's key; not read with plans set
     api_key_env: str = "OPENAI_API_KEY"
     #: extra request parameters: a Chat Completions endpoint's recommended sampling, or the Responses API's
     #: service_tier (flex bills half and may queue; its capacity 429s are waited out like rate limits)
@@ -349,6 +349,11 @@ class ApiReflectionConfig(BaseReflectionConfig):
                 if name.endswith(".json") and os.path.isfile(real) and real not in (p for _, p in out):
                     out.append((name.removesuffix(".json"), real))
         return out
+
+    @property
+    def api_key(self) -> str | None:
+        # on plans no call goes through this client, which cannot be built without a key
+        return "unused" if self.plan_credentials else os.environ.get(self.api_key_env)
 
     @property
     def plan_files(self) -> list[str]:
@@ -490,7 +495,7 @@ class ApiReflector(AbstractReflector):
             return first.user.format(**values, turns=self._render_attempt(turns, obs_cap, resp_cap))
 
         deadline = time.monotonic() + WALL_S
-        async with AsyncOpenAI(api_key=os.environ.get(cfg.api_key_env), base_url=cfg.base_url,
+        async with AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url,
                                timeout=TIMEOUT_S, max_retries=MAX_RETRIES) as client:
             async def ask(call, render, use):
                 result = await self._ask(client, BadRequestError, RateLimitError, call, render, use, deadline)
@@ -543,7 +548,7 @@ class ApiReflector(AbstractReflector):
         gold = fence(self._clip(gold, cfg.max_patch_chars), "diff") if cfg.include_gold and gold else "(not available)"
         values = {"task": issue.group(1).strip() if issue else task, "gold": gold}
         deadline = time.monotonic() + WALL_S
-        async with AsyncOpenAI(api_key=os.environ.get(cfg.api_key_env), base_url=cfg.base_url,
+        async with AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url,
                                timeout=TIMEOUT_S, max_retries=MAX_RETRIES) as client:
             for count in range(min(len(successes), MAX_DIGEST_SUCCESSES), 0, -1):
                 def render_user(obs_cap, resp_cap, chosen=successes[:count]):
@@ -683,7 +688,7 @@ class ApiReflector(AbstractReflector):
             return judge.user.format(**values, turns=self._render_attempt(before, obs_cap, resp_cap, hints))
 
         self._counts["reflect_judged"] += len(hints)
-        async with AsyncOpenAI(api_key=os.environ.get(cfg.api_key_env), base_url=cfg.base_url,
+        async with AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url,
                                timeout=TIMEOUT_S, max_retries=MAX_RETRIES) as client:
             try:
                 verdicts = await self._ask(client, BadRequestError, RateLimitError, judge, render,
@@ -821,7 +826,7 @@ class ApiReflector(AbstractReflector):
                     self._plan_schema = False
                     self.logger.warning(f"ChatGPT plan refused the answer schema ({exc.param}); asking without it")
                     continue
-                self.logger.warning(f"ChatGPT plan call refused, the next plan or the API key serves this one: {exc}")
+                self.logger.warning(f"ChatGPT plan call refused, the next plan serves it or the call waits: {exc}")
                 code = exc.code
                 break
             except APIStatusError as exc:

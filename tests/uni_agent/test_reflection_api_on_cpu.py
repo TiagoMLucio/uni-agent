@@ -596,6 +596,13 @@ def plan(monkeypatch):
     return {"plan_credentials": "/creds/chatgpt_plan.json", "sampling": {"service_tier": "flex"}}
 
 
+def test_on_plans_no_api_key_is_read(monkeypatch, plan):
+    monkeypatch.setenv("OPENAI_API_KEY", "real")
+    seen_clients.clear()
+    reflect(monkeypatch, [answer((1, "api"))], plan=[answer((1, "plan"))], **plan)
+    assert [c["api_key"] for c in seen_clients] == ["unused", "plan-token:/creds/chatgpt_plan.json"]
+
+
 def test_the_plan_serves_the_call_in_its_required_form(monkeypatch, plan):
     hints, seen, r = reflect(monkeypatch, [answer((1, "api"))], plan=[answer((1, "plan"))], **plan)
     assert hints == {1: "plan"} and seen == [] and len(plan_seen) == 1

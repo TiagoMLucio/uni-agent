@@ -36,6 +36,7 @@ skip_first_tokens: 0
 turn_hint_voice: user
 
 # Contrast teacher's hint text (same template and voice): target = student + hint teacher - contrast teacher.
+# Null is no contrast. With contrast_source other_row the text is only the fallback.
 contrast_hint: null
 
 # What the contrast's shift is added to: "student", or "teacher" (the teacher on the turn with no note, a fixed point).
