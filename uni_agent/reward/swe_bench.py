@@ -389,7 +389,7 @@ class FeedbackConfig(BaseModel):
     """
 
     enabled: bool = False
-    # Keep legacy rendering available for old experiments; diagnostic is selected by base/agent.yaml.
+    # Keep legacy rendering available for old experiments; the agent config selects diagnostic.
     format: Literal["legacy", "diagnostic"] = "legacy"
     context_lines: int = Field(default=10, ge=1)
     value_chars: int = Field(default=4096, ge=128)

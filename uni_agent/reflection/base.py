@@ -86,7 +86,7 @@ class BaseReflectionConfig(BaseModel):
     chat_template_kwargs: dict | None = None
     include_gold: bool = True
     # what the attempt actually produced; the other half of "what they did vs what was needed".
-    # Captured by the reward spec (``reward.agent_patch_context`` sets its width).
+    # Captured by the reward spec (``reward.agent_patch_diff_args`` sets its width).
     include_agent_patch: bool = True
     include_exec_feedback: bool = True
     max_selected_turns: int = 3
