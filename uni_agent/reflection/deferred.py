@@ -5,7 +5,8 @@ for the phase and put back to sleep after it, and their hints go to their rows a
 The servers are vLLM OpenAI servers started with ``--enable-sleep-mode`` and ``VLLM_SERVER_DEV_MODE=1`` (their
 ``/wake_up``, ``/sleep``, ``/is_sleeping`` and ``/collective_rpc``); ``ENDPOINTS_ENV`` names a folder holding one file per node, one server
 URL per line (``http://host:port/v1``). Each server serves ``PER_SERVER`` failures at a time, a free slot taking the
-next failure, and a failure's judge calls follow its writer call on the same server.
+next failure, and a failure's judge calls follow its writer call on the same server. A server that stops answering takes
+no more failures in the phase, and the ones it held go to another.
 """
 from __future__ import annotations
 
@@ -31,6 +32,10 @@ SLEEP_LEVEL = 2
 #: a level-2 wake: the weights' memory, the weights read back from the checkpoint, then the cache
 WAKE_CALLS = (("/wake_up?tags=weights", None), ("/collective_rpc", {"method": "reload_weights"}),
               ("/wake_up?tags=kv_cache", None))
+#: servers that may die on a failure before it is given up, so one that kills its server does not take them all
+MAX_SERVERS_LOST = 2
+#: how often an idle slot looks for a failure handed back
+POLL_S = 1.0
 #: the job's own servers take any key; one is set when the reflector's key variable is not
 LOCAL_KEY = "local-reflector"
 
@@ -113,10 +118,19 @@ async def _reflect(path: str, url: str, measure: _Measure) -> tuple[dict[int, st
     return {int(step): text for step, text in (hints or {}).items()}, reflector.call_metrics()
 
 
+def _server_gone(exc: Exception) -> bool:
+    """Whether a failure's calls lost their server (no connection after the client's retries), a slow reply apart."""
+    if exc.__cause__ is None:
+        return False
+    from openai import APIConnectionError, APITimeoutError
+
+    return isinstance(exc.__cause__, APIConnectionError) and not isinstance(exc.__cause__, APITimeoutError)
+
+
 async def _phase(paths: list[str], urls: list[str], tokenizer) -> tuple[dict, list[str], list[float], list[float]]:
     """Wake the servers, reflect every failure on them, put them back to sleep whatever happened."""
     awake, wake_s = await _all(urls, "wake")
-    out = {}
+    out, dead, lost = {}, set(), Counter()
     try:
         if not awake:
             raise RuntimeError(f"none of the {len(urls)} reflector servers woke up")
@@ -125,18 +139,30 @@ async def _phase(paths: list[str], urls: list[str], tokenizer) -> tuple[dict, li
             queue.put_nowait(path)
 
         async def slot(url: str):
-            while not queue.empty():
+            while url not in dead and len(out) < len(paths):
+                if queue.empty():
+                    # a failure in flight elsewhere comes back here if its server dies
+                    await asyncio.sleep(POLL_S)
+                    continue
                 path = queue.get_nowait()
                 try:
                     out[path] = await _reflect(path, url, measure)
                 except Exception as exc:  # noqa: BLE001  hints are optional: the step goes on without this one's
-                    logger.warning(f"deferred reflection failed for {path} on {url}: {exc!r}")
-                    out[path] = (None, {})
+                    gone = _server_gone(exc)
+                    if gone:
+                        dead.add(url)
+                        lost[path] += 1
+                    if gone and lost[path] < MAX_SERVERS_LOST and len(dead) < len(awake):
+                        logger.error(f"reflector server {url} is gone, {path} goes to another: {exc!r}")
+                        queue.put_nowait(path)
+                    else:
+                        logger.warning(f"deferred reflection failed for {path} on {url}: {exc!r}")
+                        out[path] = (None, {})
 
         await asyncio.gather(*(slot(url) for url in awake for _ in range(PER_SERVER)))
     finally:
         _, sleep_s = await _all(awake, "sleep")
-    return out, awake, wake_s, sleep_s
+    return out, [url for url in awake if url not in dead], wake_s, sleep_s
 
 
 def _run_in_thread(coro):

@@ -12,6 +12,7 @@ import pytest
 
 from uni_agent.reflection import deferred
 from uni_agent.reflection.api import ApiReflector
+from uni_agent.reflection.base import ReflectionFailed
 from uni_agent.reflection.pipeline import PipelineReflectionConfig
 
 from .test_reflection_api_on_cpu import TASK, TURNS, Policy, fake_openai
@@ -212,6 +213,105 @@ def test_each_row_reports_whether_its_failure_was_served_as_the_in_loop_reflecti
     assert rows[0]["timings"] == {"loop_wall": 9.0, "reflect_failed": 1.0, "reflect_empty": 0.0}
     assert rows[1]["timings"] == {"reflect_failed": 0.0, "reflect_empty": 1.0}
     assert metrics["reflection/failed"] == 0.5 and metrics["reflection/empty"] == 0.5
+
+
+class GoneError(Exception):
+    pass
+
+
+class SlowError(GoneError):
+    pass
+
+
+def run_phase(monkeypatch, reflect, n_paths, servers=("http://a:1/v1", "http://b:1/v1")):
+    monkeypatch.setitem(sys.modules, "openai",
+                        types.SimpleNamespace(APIConnectionError=GoneError, APITimeoutError=SlowError))
+
+    async def control(urls, action):
+        return list(urls), [1.0] * len(urls)
+
+    monkeypatch.setattr(deferred, "_all", control)
+    monkeypatch.setattr(deferred, "_reflect", reflect)
+    monkeypatch.setattr(deferred, "POLL_S", 0.01)
+    paths = [f"p{i:02d}" for i in range(n_paths)]
+    return asyncio.run(deferred._phase(paths, list(servers), tokenizer=None))
+
+
+def unserved(error=GoneError):
+    exc = ReflectionFailed("reflection call failed")
+    exc.__cause__ = error()
+    return exc
+
+
+def test_a_dead_servers_failures_go_to_a_live_one_and_it_takes_no_more(monkeypatch):
+    asked = []
+
+    async def reflect(path, url, measure):
+        asked.append((path, url))
+        await asyncio.sleep(0)
+        if "//a" in url:
+            raise unserved()
+        return {1: path}, {}
+
+    out, live, _, _ = run_phase(monkeypatch, reflect, 30)
+    assert len(out) == 30 and all(hints == {1: path} for path, (hints, _) in out.items())
+    assert live == ["http://b:1/v1"], "the dead server counts as down"
+    assert sum("//a" in url for _, url in asked) <= deferred.PER_SERVER
+
+
+def test_an_idle_server_takes_a_failure_handed_back_at_the_end(monkeypatch):
+    async def reflect(path, url, measure):
+        if "//a" in url:
+            await asyncio.sleep(0.2)
+            raise unserved()
+        return {1: path}, {}
+
+    out, _, _, _ = run_phase(monkeypatch, reflect, 16)
+    assert all(hints == {1: path} for path, (hints, _) in out.items()) and len(out) == 16
+
+
+def test_a_failure_that_kills_its_server_twice_is_given_up(monkeypatch):
+    servers = [f"http://{name}:1/v1" for name in "abcd"]
+
+    async def reflect(path, url, measure):
+        await asyncio.sleep(0)
+        if path == "p00":
+            raise unserved()
+        await asyncio.sleep(0.05)
+        return {1: path}, {}
+
+    out, live, _, _ = run_phase(monkeypatch, reflect, 4, servers)
+    assert out["p00"] == (None, {}) and len(live) == 2
+    assert all(hints == {1: path} for path, (hints, _) in out.items() if path != "p00")
+
+
+def test_a_slow_or_refused_call_fails_its_failure_and_keeps_its_server(monkeypatch):
+    async def reflect(path, url, measure):
+        raise unserved(SlowError) if path == "p00" else ReflectionFailed("no reply")
+
+    out, live, _, _ = run_phase(monkeypatch, reflect, 3, ["http://a:1/v1"])
+    assert out == {p: (None, {}) for p in ("p00", "p01", "p02")} and live == ["http://a:1/v1"]
+
+
+def test_failures_left_when_every_server_is_gone_are_failed_ones(monkeypatch, tmp_path):
+    (tmp_path / "endpoints").mkdir()
+    (tmp_path / "endpoints" / "node1").write_text("http://a:1/v1\n")
+
+    async def control(urls, action):
+        return list(urls), [1.0] * len(urls)
+
+    async def reflect(path, url, measure):
+        await asyncio.sleep(0)
+        raise unserved()
+
+    monkeypatch.setitem(sys.modules, "openai",
+                        types.SimpleNamespace(APIConnectionError=GoneError, APITimeoutError=SlowError))
+    monkeypatch.setattr(deferred, "_all", control)
+    monkeypatch.setattr(deferred, "_reflect", reflect)
+    rows = [{"reflection_request": f"p{i:02d}", "turn_spans": []} for i in range(20)]
+    metrics = deferred.reflect_rows(rows, tokenizer=None, folder=str(tmp_path / "endpoints"))
+    assert all(row["timings"]["reflect_failed"] == 1.0 for row in rows)
+    assert metrics["reflection/failed"] == 1.0 and metrics["reflection/servers_down"] == 1.0
 
 
 def test_the_phase_needs_the_jobs_servers_and_skips_a_batch_with_nothing_deferred(tmp_path):
