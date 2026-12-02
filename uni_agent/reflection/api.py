@@ -16,7 +16,7 @@ import re
 import time
 from typing import ClassVar
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 
 from uni_agent.reflection import chatgpt_plan
 from uni_agent.reflection.base import (OVER_BUDGET, AbstractReflector, BaseReflectionConfig, ReflectionFailed,
@@ -46,6 +46,14 @@ SUCCESS_OUTPUT_CHARS = 300
 SUCCESS_PATCH_CHARS = 20_000
 #: the fields the writer may name: only the turns before the placed one, and the placement's diagnosis
 WRITER_FIELDS = frozenset({"task", "turn", "turns_before", "mistake", "type", "type_rule", "seen_before", "gold"})
+#: the fields the judge may name: the attempt up to its last hint with every hint placed before its turn, and the hinted
+#: turns as a list
+JUDGE_FIELDS = frozenset({"task", "turns", "hinted_turns"})
+#: the judge's verdicts; a hint is kept when everything it claims is supported by or derivable from the turns before it
+VERDICTS = ("supported", "derivable", "unsupported")
+KEPT_VERDICTS = frozenset({"supported", "derivable"})
+#: the efforts a Chat Completions endpoint takes as reasoning_effort; another (Qwen3.8's xhigh) goes to its chat template
+CHAT_EFFORTS = ("low", "medium", "high")
 #: a high-effort read of a 150-turn trace takes minutes
 TIMEOUT_S = 1200.0
 #: the client's own retries, with backoff, on transient server errors
@@ -159,22 +167,28 @@ GROUPED_NOTES_SCHEMA = {"type": "object", "additionalProperties": False, "requir
                             "properties": _GROUPED_NOTE}}, "no_note_reason": _STR}}
 DIGEST_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["digest"],
                  "properties": {"digest": _STR}}
-_REFERENCE_NOTE = {"turn": {"type": "integer"}, "quote": _STR, "reason": _STR, "note": _STR}
-_COMPARED_NOTE = {"turn": {"type": "integer"}, "quote": _STR, "success_turn": _STR, "reason": _STR, "note": _STR}
-#: the failure in a sentence or two, then the notes; a compared note names the successful attempt's turn it rests on
-COMPARED_NOTES_SCHEMA, REFERENCE_NOTES_SCHEMA = (
+_REFERENCE_HINT = {"turn": {"type": "integer"}, "quote": _STR, "reason": _STR, "note": _STR}
+_SUCCESS_HINT = {"turn": {"type": "integer"}, "quote": _STR, "success_turn": _STR, "reason": _STR, "note": _STR}
+#: the failure in a sentence or two, then the notes; a success hint names the successful attempt's turn it rests on
+SUCCESS_HINTS_SCHEMA, REFERENCE_HINTS_SCHEMA = (
     {"type": "object", "additionalProperties": False, "required": ["failure", "notes", "no_note_reason"],
      "properties": {"failure": _STR, "notes": {"type": "array", "items": {
          "type": "object", "additionalProperties": False, "required": list(note), "properties": note}},
          "no_note_reason": _STR}}
-    for note in (_COMPARED_NOTE, _REFERENCE_NOTE))
+    for note in (_SUCCESS_HINT, _REFERENCE_HINT))
+VERDICTS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["verdicts"],
+                   "properties": {"verdicts": {"type": "array", "items": {
+                       "type": "object", "additionalProperties": False, "required": ["turn", "verdict", "claim", "reason"],
+                       "properties": {"turn": {"type": "integer"}, "verdict": {"type": "string", "enum": list(VERDICTS)},
+                                      "claim": _STR, "reason": _STR}}}}}
 SCHEMAS = {"hints": ("hint_positions", ANSWER_SCHEMA), "turn_hint": ("hint_turn", TURN_HINT_SCHEMA),
            "placement": ("hint_placement", PLACEMENT_SCHEMA), "note": ("hint_note", NOTE_SCHEMA),
            "check": ("hint_note", NOTE_SCHEMA), "placed_checks": ("hint_notes", PLACED_CHECKS_SCHEMA),
            "placed_notes": ("hint_notes", PLACED_NOTES_SCHEMA), "grouped_notes": ("hint_notes", GROUPED_NOTES_SCHEMA),
            "digest": ("success_digest", DIGEST_SCHEMA),
-           "compared_notes": ("hint_notes", COMPARED_NOTES_SCHEMA),
-           "reference_notes": ("hint_notes", REFERENCE_NOTES_SCHEMA)}
+           "success_hints": ("hint_notes", SUCCESS_HINTS_SCHEMA),
+           "reference_hints": ("hint_notes", REFERENCE_HINTS_SCHEMA),
+           "verdicts": ("hint_verdicts", VERDICTS_SCHEMA)}
 
 
 def fence(text: str, lang: str = "") -> str:
@@ -309,22 +323,36 @@ class ApiReflectionConfig(BaseReflectionConfig):
     #: it and waits when none can; with plans set the API key is never used. A folder is listed again on every call:
     #: its *.json entries by name, each resolved to the login file it links to, so plans change without a restart
     plan_credentials: str | list[str] | None = None
+    #: a failure's call is not made in its rollout: its inputs are stored, and the trainer makes it once every rollout of
+    #: the step is done, on reflector servers that use the rollout's GPUs in between (``base_url`` is theirs)
+    deferred: bool = False
+
+    @field_validator("sampling", mode="before")
+    @classmethod
+    def _cleared_sampling(cls, value):
+        # a reflector that inherits another's sampling clears it with null: the endpoint's own defaults apply
+        return {} if value is None else value
 
     @property
-    def plan_files(self) -> list[str]:
+    def plan_logins(self) -> list[tuple[str, str]]:
+        """Each plan in order: its name (the folder entry or the file named, less .json) and its login file."""
         plans = self.plan_credentials
-        out: list[str] = []
+        out: list[tuple[str, str]] = []
         for entry in [] if not plans else [plans] if isinstance(plans, str) else list(plans):
             path = os.path.expanduser(entry)
             if not os.path.isdir(path):
-                out.append(path)
+                out.append((os.path.basename(path).removesuffix(".json"), path))
                 continue
             for name in sorted(os.listdir(path)):
                 # *.json only: a login file's .lock and .tmp siblings are skipped, and so is a broken link
                 real = os.path.realpath(os.path.join(path, name))
-                if name.endswith(".json") and os.path.isfile(real) and real not in out:
-                    out.append(real)
+                if name.endswith(".json") and os.path.isfile(real) and real not in (p for _, p in out):
+                    out.append((name.removesuffix(".json"), real))
         return out
+
+    @property
+    def plan_files(self) -> list[str]:
+        return [path for _, path in self.plan_logins]
 
     @property
     def digest_call(self) -> CallSpec | None:
@@ -332,15 +360,21 @@ class ApiReflectionConfig(BaseReflectionConfig):
 
     @property
     def trace_calls(self) -> list[CallSpec]:
-        return [call for call in self.calls if call.per != "task"]
+        return [call for call in self.calls if call.per not in ("task", "hints")]
+
+    @property
+    def judge_call(self) -> CallSpec | None:
+        return next((call for call in self.calls if call.per == "hints"), None)
 
     @property
     def reads_successes(self) -> bool:
         """Whether a failure's call reads one of its task's successful attempts, which are awaited first."""
-        return [call.parse for call in self.trace_calls] == ["compared_notes", "reference_notes"]
+        return [call.parse for call in self.trace_calls] == ["success_hints", "reference_hints"]
 
     @model_validator(mode="after")
     def _check_calls(self):
+        if any(call.parse == "verdicts" for call in self.trace_calls):
+            raise ValueError("verdicts are the judge's answer: its call is per=hints")
         digest = self.digest_call
         if digest is not None:
             if self.calls[0] is not digest or sum(call.per == "task" for call in self.calls) > 1:
@@ -359,16 +393,16 @@ class ApiReflectionConfig(BaseReflectionConfig):
             raise ValueError("the api reflector's calls after the digest are per-trace calls")
         if self.reads_successes:
             if digest is not None or not self.failed_only:
-                raise ValueError("a compared_notes call reads a failure's successful sibling: no digest call, and "
+                raise ValueError("a success_hints call reads a failure's successful sibling: no digest call, and "
                                  "failed_only stays on")
             if ["success" in _fields(call.user) for call in self.trace_calls] != [True, False]:
-                raise ValueError("the compared_notes call names {success}; the reference_notes call, for a task no "
+                raise ValueError("the success_hints call names {success}; the reference_hints call, for a task no "
                                  "attempt solved, does not")
             allowed = (FIELDS | {"success"}, FIELDS)
         elif len(parses) == 2:
             if parses[0] != "placement" or parses[1] not in ("note", "check"):
                 raise ValueError("the api reflector's two calls are a placement, then a note or a check, or a "
-                                 "compared_notes call, then a reference_notes call")
+                                 "success_hints call, then a reference_hints call")
             allowed = (FIELDS, WRITER_FIELDS)
         elif len(parses) == 1:
             if parses[0] not in ("hints", "turn_hint", "placed_checks", "placed_notes", "grouped_notes"):
@@ -379,6 +413,19 @@ class ApiReflectionConfig(BaseReflectionConfig):
             raise ValueError("the api reflector makes one call per trace, or a placement and a writer call")
         if self.plan_credentials and self.base_url is not None:
             raise ValueError("ChatGPT plan calls go to the OpenAI Responses API: plan_credentials needs no base_url")
+        judge = self.judge_call
+        if judge is not None:
+            if self.calls[-1] is not judge or sum(call.per == "hints" for call in self.calls) > 1:
+                raise ValueError("the judge call is the api reflector's last call and its only per-hints one")
+            if judge.parse != "verdicts":
+                raise ValueError(f"call {judge.id!r}: a per-hints call parses its answer as verdicts")
+            unknown = _fields(judge.user) - JUDGE_FIELDS
+            if unknown:
+                raise ValueError(f"call {judge.id!r} references fields it cannot be given: {sorted(unknown)}")
+        if self.deferred and (self.base_url is not None or self.plan_credentials):
+            raise ValueError("a deferred reflection runs on the job's own reflector servers: no base_url and no plans")
+        if self.deferred and digest is not None:
+            raise ValueError("a digest call is made during the rollouts: a deferred reflection has none")
         if digest is not None:
             allowed = tuple(fields | {"digest"} for fields in allowed)
         for call, fields in zip(self.trace_calls, allowed, strict=True):
@@ -402,6 +449,15 @@ class ApiReflector(AbstractReflector):
 
     @rollout_trace_op
     async def reflect_trajectory(
+        self, task: str, turns: list[dict], gold: str, feedback: str, outcome: str = "", agent_patch: str = "",
+        digest: str | None = None, success: dict | None = None,
+    ) -> dict[int, str]:
+        hints = await self._write(task, turns, gold, feedback, outcome, agent_patch, digest, success)
+        if hints and self.config.judge_call is not None:
+            hints = await self._judged(hints, turns, task)
+        return hints
+
+    async def _write(
         self, task: str, turns: list[dict], gold: str, feedback: str, outcome: str = "", agent_patch: str = "",
         digest: str | None = None, success: dict | None = None,
     ) -> dict[int, str]:
@@ -436,8 +492,12 @@ class ApiReflector(AbstractReflector):
         deadline = time.monotonic() + WALL_S
         async with AsyncOpenAI(api_key=os.environ.get(cfg.api_key_env), base_url=cfg.base_url,
                                timeout=TIMEOUT_S, max_retries=MAX_RETRIES) as client:
-            def ask(call, render, use):
-                return self._ask(client, BadRequestError, RateLimitError, call, render, use, deadline)
+            async def ask(call, render, use):
+                result = await self._ask(client, BadRequestError, RateLimitError, call, render, use, deadline)
+                # a failed call, not an empty one: the trainer's writer check counts it
+                if result is None:
+                    raise ReflectionFailed(f"{call.id}: no reply the parser could read")
+                return result
 
             if first.parse != "placement":
                 try:
@@ -521,9 +581,12 @@ class ApiReflector(AbstractReflector):
 
     async def _ask(self, client, bad_request_error, rate_limit_error, call, render_user, use, deadline):
         """One call through the render ladder. ``use`` turns a reply into its result and the fields
-        recorded with it; a falsy result is unusable and is drawn again at the same rung."""
+        recorded with it; a falsy result is unusable and is drawn again at the same rung. After the
+        draws, the last result the parser read (an empty one), or None when it could read none."""
         cfg = self.config
         max_tokens = call.max_output_tokens or cfg.max_output_tokens
+        unserved = {"model": cfg.model, "served_model": None, "plan": None, "schema": call.parse}
+        parsed = None
         async for rung, obs_cap, resp_cap, messages, _, _ in self._renders(
             call.system, render_user, max_tokens, call.id, None
         ):
@@ -532,42 +595,48 @@ class ApiReflector(AbstractReflector):
                 try:
                     with rollout_trace_span(f"reflect:{call.id}", metadata={
                             "model": cfg.model, "obs_cap": obs_cap, "resp_cap": resp_cap}):
-                        text, usage, status = await asyncio.wait_for(
+                        text, usage, status, served = await asyncio.wait_for(
                             self._request(client, rate_limit_error, messages, max_tokens, call.parse),
                             timeout=deadline - start)
                 except bad_request_error as exc:
                     if "context" not in str(exc).lower():
                         self.logger.warning(f"Reflection call failed; no hints for this rollout: {exc}")
-                        await self._record(call.id, None, messages, None, None, obs_cap, resp_cap, error=repr(exc))
+                        await self._record(call.id, None, messages, None, None, obs_cap, resp_cap, error=repr(exc),
+                                           extra=unserved)
                         raise ReflectionFailed(f"reflection call failed: {exc!r}") from exc
                     self.logger.info(f"Reflection render over budget (obs_cap={obs_cap}, resp_cap={resp_cap}): {exc}")
-                    await self._record(call.id, None, messages, None, None, obs_cap, resp_cap, error=OVER_BUDGET)
+                    await self._record(call.id, None, messages, None, None, obs_cap, resp_cap, error=OVER_BUDGET,
+                                       extra=unserved)
                     break
                 except asyncio.TimeoutError as exc:
                     await self._record(call.id, None, messages, None, None, obs_cap, resp_cap,
-                                       error=f"over the {WALL_S:.0f} s wall budget")
+                                       error=f"over the {WALL_S:.0f} s wall budget", extra=unserved)
                     raise ReflectionFailed(f"reflection over its {WALL_S:.0f} s wall budget") from exc
                 except Exception as exc:
                     self.logger.warning(f"Reflection call failed; no hints for this rollout: {exc}")
-                    await self._record(call.id, None, messages, None, None, obs_cap, resp_cap, error=repr(exc))
+                    await self._record(call.id, None, messages, None, None, obs_cap, resp_cap, error=repr(exc),
+                                       extra=unserved)
                     raise ReflectionFailed(f"reflection call failed: {exc!r}") from exc
                 result, recorded = use(text)
                 await self._record(call.id, None, messages, text, usage.get("input_tokens"), obs_cap, resp_cap,
-                                   draw=draw, extra={"model": cfg.model, "status": status,
+                                   draw=draw, extra={**unserved, **served, "status": status,
                                                      "seconds": round(time.monotonic() - start, 1),
                                                      "usage": usage, **recorded})
                 if result:
                     self._counts["reflect_rung"] = max(self._counts["reflect_rung"], rung)
                     self.logger.info(f"Reflection {call.id} ok: {usage}")
                     return result
+                parsed = result if result is not None else parsed
                 self.logger.info(f"Reflection reply unusable (draw {draw + 1}, status {status})")
             else:
                 # a reply the parser could not use is no reason to ask again from a smaller view
-                return None
+                return parsed
         raise ReflectionFailed("render over budget at every shrink level")
 
     def _use_hints(self, text: str, turns: list[dict], task: str, parse: str):
         hints, leaks = self._hints(text, turns, task, parse)
+        if hints is None:
+            return None, {"hints": {}, "unseen_names": {}}
         self._counts["reflect_leaky_hints"] += sum(1 for step in hints if leaks.get(step))
         return hints, {"hints": hints, "unseen_names": leaks}
 
@@ -592,30 +661,77 @@ class ApiReflector(AbstractReflector):
         if UNSAFE.search(hint):
             self._counts["reflect_unsafe_hints"] += 1
             self.logger.warning(f"Hint for turn {step} dropped, it carries chat control text: {hint!r}")
-            return None, {"note": answer}
+            return {}, {"note": answer}
         hints = {step: self._clip_diagnosis(hint.strip())}
         leaks = self._leaks(hints, turns, task)
         self._counts["reflect_leaky_hints"] += sum(1 for s in hints if leaks.get(s))
         return hints, {"hints": hints, "unseen_names": leaks, "note": answer}
 
-    async def _request(self, client, rate_limit_error, messages, max_tokens, parse) -> tuple[str, dict, str]:
-        """One call on either API: (reply text, token use, completion status)."""
+    async def _judged(self, hints: dict[int, str], turns: list[dict], task: str) -> dict[int, str]:
+        """The hints the judge keeps, read in one call against the attempt up to the last hint, each hint placed just
+        before its turn. A hint it finds unsupported is dropped, and so is every hint of a reply that does not give each
+        one a verdict: a wrong hint costs more than a good one lost."""
+        from openai import AsyncOpenAI, BadRequestError, RateLimitError
+
+        cfg, judge = self.config, self.config.judge_call
+        issue = ISSUE.search(task or "")
+        before = [turn for turn in turns if turn["step"] < max(hints)]
+        values = {"task": issue.group(1).strip() if issue else task,
+                  "hinted_turns": ", ".join(f"turn {step}" for step in sorted(hints))}
+
+        def render(obs_cap, resp_cap):
+            return judge.user.format(**values, turns=self._render_attempt(before, obs_cap, resp_cap, hints))
+
+        self._counts["reflect_judged"] += len(hints)
+        async with AsyncOpenAI(api_key=os.environ.get(cfg.api_key_env), base_url=cfg.base_url,
+                               timeout=TIMEOUT_S, max_retries=MAX_RETRIES) as client:
+            try:
+                verdicts = await self._ask(client, BadRequestError, RateLimitError, judge, render,
+                                           lambda text: self._use_verdicts(text, hints), time.monotonic() + WALL_S)
+            except ReflectionFailed:
+                verdicts = None
+        if not verdicts:
+            self._counts["reflect_judge_dropped"] += len(hints)
+            self._counts["reflect_judge_failed"] += len(hints)
+            return {}
+        kept = {step: hint for step, hint in hints.items() if verdicts[step] in KEPT_VERDICTS}
+        self._counts["reflect_judge_dropped"] += len(hints) - len(kept)
+        return kept
+
+    def _use_verdicts(self, text: str, hints: dict[int, str]):
+        """Each hinted turn's verdict, or None unless every hint has one."""
+        answer = self._extract_json_object(text, strict=False)
+        entries = answer.get("verdicts") if isinstance(answer, dict) else None
+        got = {}
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict) and entry.get("verdict") in VERDICTS:
+                try:
+                    got[int(entry.get("turn"))] = entry["verdict"]
+                except (TypeError, ValueError):
+                    continue
+        verdicts = {step: got[step] for step in hints if step in got}
+        return (verdicts if len(verdicts) == len(hints) else None), {"verdicts": answer}
+
+    async def _request(self, client, rate_limit_error, messages, max_tokens, parse) -> tuple[str, dict, str, dict]:
+        """One call on either API: (reply text, token use, completion status, who served it: the model id the response
+        names and the plan's name, None off the plans)."""
         cfg = self.config
         if cfg.base_url is None:
             name, schema = SCHEMAS[parse]
             # with plans configured the API key is never used: when every plan rests or refuses, or a plan folder is
             # empty, the call waits for one, bounded by the reflection's wall budget
             while cfg.plan_credentials:
-                plans = cfg.plan_files
-                for i, path in enumerate(plans):
+                plans = cfg.plan_logins
+                for i, (plan, path) in enumerate(plans):
                     if _PLAN_REST.get(path, 0.0) > time.monotonic():
                         continue
                     served = await self._plan_request(path, messages, name, schema)
                     if served is not None:
                         self._counts["reflect_plan_backup_calls"] += i > 0
-                        return served
+                        text, usage, status, model = served
+                        return text, usage, status, {"served_model": model, "plan": plan}
                 self._counts["reflect_plan_waits"] += 1
-                first_free = min((_PLAN_REST.get(path, 0.0) for path in plans), default=0.0)
+                first_free = min((_PLAN_REST.get(path, 0.0) for _, path in plans), default=0.0)
                 await asyncio.sleep(max(first_free - time.monotonic(), PLAN_BUSY_WAIT_S))
             response = await self._create(
                 client.responses.create, rate_limit_error,
@@ -631,11 +747,14 @@ class ApiReflector(AbstractReflector):
                 "output_tokens": u.output_tokens or 0,
                 "reasoning_tokens": getattr(u.output_tokens_details, "reasoning_tokens", 0) or 0,
             }
-            return response.output_text or "", self._tally(usage), response.status
+            return (response.output_text or "", self._tally(usage), response.status,
+                    {"served_model": getattr(response, "model", None), "plan": None})
+        effort = cfg.reasoning_effort
         response = await self._create(
             client.chat.completions.create, rate_limit_error,
             model=cfg.model, messages=messages, max_tokens=max_tokens, response_format={"type": "json_object"},
-            extra_body={"reasoning_effort": cfg.reasoning_effort}, **cfg.sampling,
+            extra_body={"reasoning_effort": effort} if effort in CHAT_EFFORTS
+            else {"chat_template_kwargs": {"reasoning_effort": effort}}, **cfg.sampling,
         )
         u = response.usage
         usage = {} if u is None else {
@@ -645,16 +764,18 @@ class ApiReflector(AbstractReflector):
             "reasoning_tokens": getattr(getattr(u, "completion_tokens_details", None), "reasoning_tokens", 0) or 0,
         }
         choice = response.choices[0]
-        return choice.message.content or "", self._tally(usage), choice.finish_reason
+        return (choice.message.content or "", self._tally(usage), choice.finish_reason,
+                {"served_model": getattr(response, "model", None), "plan": None})
 
     def _rest(self, path: str, why) -> None:
         _PLAN_REST[path] = time.monotonic() + PLAN_REST_S
         self.logger.warning(f"ChatGPT plan {os.path.basename(path)} rests {PLAN_REST_S / 60:.0f} min ({why}); the next "
                             "plan serves until then, or the call waits")
 
-    async def _plan_request(self, path, messages, name, schema) -> tuple[str, dict, str] | None:
+    async def _plan_request(self, path, messages, name, schema) -> tuple[str, dict, str, str | None] | None:
         """One call on the ChatGPT plan whose credentials are at ``path``, in the form that path requires (streamed,
-        not stored, no output cap); None when it cannot serve it. A context error goes back to the ladder."""
+        not stored, no output cap): (reply text, token use, completion status, the model id the response names); None
+        when it cannot serve it. A context error goes back to the ladder."""
         from openai import APIStatusError, AsyncOpenAI, BadRequestError
 
         cfg = self.config
@@ -689,7 +810,7 @@ class ApiReflector(AbstractReflector):
                     "reasoning_tokens": getattr(u.output_tokens_details, "reasoning_tokens", 0) or 0,
                 }
                 self._counts["reflect_plan_calls"] += 1
-                return text or final.output_text or "", self._tally(usage), final.status
+                return text or final.output_text or "", self._tally(usage), final.status, getattr(final, "model", None)
             except chatgpt_plan.PlanUnavailable as exc:
                 self._rest(path, exc)
                 break
@@ -738,6 +859,9 @@ class ApiReflector(AbstractReflector):
         out = {**super().call_metrics(), **{key: float(self._counts[key]) for key in (
             *USAGE, "reflect_leaky_hints", "reflect_rate_limited", "reflect_unsafe_hints", "reflect_plan_calls",
             "reflect_plan_backup_calls", "reflect_plan_fallbacks", "reflect_plan_waits", "reflect_reference_fallback")}}
+        if self.config.judge_call is not None:
+            out.update({key: float(self._counts[key]) for key in (
+                "reflect_judged", "reflect_judge_dropped", "reflect_judge_failed")})
         # only the trajectory that wrote its task's digest reports how many attempts it read
         if self._counts["reflect_digest_attempts"]:
             out["reflect_digest_attempts"] = float(self._counts["reflect_digest_attempts"])
@@ -749,26 +873,34 @@ class ApiReflector(AbstractReflector):
         return usage
 
     def _hints(self, text: str, turns: list[dict], task: str,
-               parse: str = "hints") -> tuple[dict[int, str], dict[int, list[str]]]:
+               parse: str = "hints") -> tuple[dict[int, str] | None, dict[int, list[str]]]:
         """The best turns in the model's order, capped at the budget, with the names each hint
-        cites that the agent had not seen before that turn (logged, never used to drop a hint)."""
+        cites that the agent had not seen before that turn (logged, never used to drop a hint).
+        None for a reply the parser cannot read: no answer object, no list of picks, or no pick
+        with its hint's field."""
         answer = self._extract_json_object(text, strict=False)
         if not isinstance(answer, dict):
-            top = []
+            top = None
         elif parse == "turn_hint":
             top = [{"turn": answer.get("turn"), "hint": answer.get("hint")}]
-        elif parse in ("placed_checks", "placed_notes", "grouped_notes", "compared_notes", "reference_notes"):
+        elif parse in ("placed_checks", "placed_notes", "grouped_notes", "success_hints", "reference_hints"):
             notes, version = answer.get("notes"), "check" if parse == "placed_checks" else "note"
-            top = [{"turn": n.get("turn"), "hint": n.get(version)} for n in notes if isinstance(n, dict)] \
-                if isinstance(notes, list) else []
+            top = [{"turn": n.get("turn"), "hint": n.get(version)} if isinstance(n, dict) else None for n in notes] \
+                if isinstance(notes, list) else None
         else:
             top = answer.get("top")
+        if not isinstance(top, list) or top and not any(
+                isinstance(pick, dict) and isinstance(pick.get("hint"), str) for pick in top):
+            return None, {}
         valid = {turn["step"] for turn in turns}
         hints: dict[int, str] = {}
         for pick in top if isinstance(top, list) else []:
             if len(hints) >= self.config.max_selected_turns:
                 break
             step, hint = (pick.get("turn"), pick.get("hint")) if isinstance(pick, dict) else (None, None)
+            # a reply no schema bound may give the turn as a string
+            if isinstance(step, str) and step.strip().isdigit():
+                step = int(step)
             if step in valid and step not in hints and isinstance(hint, str) and hint.strip():
                 if UNSAFE.search(hint):
                     self._counts["reflect_unsafe_hints"] += 1
@@ -809,11 +941,15 @@ class ApiReflector(AbstractReflector):
         return ("<successful_attempt>\n" + "\n\n".join(rows) + "\n</successful_attempt>\n\n"
                 "Final result of the successful attempt:\n" + patch)
 
-    def _render_attempt(self, turns: list[dict], obs_cap: int | None, resp_cap: int | None) -> str:
+    def _render_attempt(self, turns: list[dict], obs_cap: int | None, resp_cap: int | None,
+                        hints: dict[int, str] | None = None) -> str:
         # once the ladder cuts outputs, an edit's confirmation keeps its first sentence and any warning after it
         short_echo = obs_cap is not None and obs_cap < self.config.max_observation_chars
         parts = []
         for turn in turns:
+            # the judge reads each hint where the agent would: just before its turn
+            if hints and turn["step"] in hints:
+                parts.append(f"### Hint shown to the agent before turn {turn['step']}\n{hints[turn['step']]}")
             output = ("\n".join(t["observation"] or "" for t in turn["tools"]) if turn["tools"]
                       else turn.get("format_error") or "(no tool call)")
             if short_echo:
@@ -822,6 +958,9 @@ class ApiReflector(AbstractReflector):
             shown = labelled_turn(self._clip_turn(raw_turn(turn["response"]), resp_cap))
             parts.append(f"### Turn {turn['step']}\n{shown}\n\n"
                          f"### Output of turn {turn['step']}\n{self._clip(output, obs_cap)}")
+        rendered = {turn["step"] for turn in turns}
+        parts += [f"### Hint shown to the agent before turn {step}\n{hints[step]}"
+                  for step in sorted(hints or {}) if step not in rendered]
         return "\n\n".join(parts)
 
     def _clip_turn(self, raw: str, cap: int | None) -> str:

@@ -80,6 +80,11 @@ def turn_hints_options(**overrides) -> dict:
     return options
 
 
+def _hint_turn(text: str) -> str:
+    """A hint's user turn under the template the config group file ships."""
+    return f"<user>{turn_hints_options()['turn_hint_template'].format(hint=text)}</>"
+
+
 def _inputs(extra_fields, uids, seq_scores, feedback, responses=None, traj_of_row=None):
     n = len(extra_fields)
     responses = responses or [RESPONSE.clone() for _ in range(n)]
@@ -466,7 +471,7 @@ def test_other_row_contrast_is_the_next_other_tasks_hint():
         texts = _contrast_texts(out, row)
         assert len(texts) == len(others)
         for text, other, hint in zip(texts, others, plain.hinted_per_row[row], strict=True):
-            assert f"<user>Note: {other}</>" in text and f"<user>Note: {hint.text}</>" not in text
+            assert _hint_turn(other) in text and _hint_turn(hint.text) not in text
     assert out.fields["teacher_seq_meta"][2].tolist() == DEGENERATE_META
     assert out.metrics["self_distillation/contrast_source_fallbacks"] == 0
     for key in ("self_distillation_mask", "loss_mask"):
@@ -477,7 +482,7 @@ def test_other_row_contrast_is_the_next_other_tasks_hint():
     assert same_task.metrics["self_distillation/contrast_source_fallbacks"] == 3
     for row in (0, 1):
         for text in _contrast_texts(same_task, row):
-            assert "<user>Note: Continue.</>" in text
+            assert _hint_turn("Continue.") in text
 
 
 def test_contrast_rows_take_the_next_distinct_other_tasks_hints():
@@ -513,7 +518,7 @@ def test_contrast_rows_take_the_next_distinct_other_tasks_hints():
         texts = _contrast_texts(out, row)
         assert len(texts) == len(others)
         for text, other in zip(texts, others, strict=True):
-            assert f"<user>Note: {other}</>" in text
+            assert _hint_turn(other) in text
     assert out.fields["teacher_seq_meta"][3].tolist() == DEGENERATE_META
     assert out.metrics["self_distillation/contrast_teachers_per_hinted_row"] == 3.0
     assert out.metrics["self_distillation/contrast_source_fallbacks"] == 0
@@ -644,6 +649,7 @@ def test_trainer_turn_hints_batch_fields_and_metrics(monkeypatch):
     )))
     tok = ToyTokenizer()
     trainer = object.__new__(main_ppo_sync.PPOTrainer)
+    trainer.global_steps = 1
     trainer.config = OmegaConf.create(
         {"actor_rollout_ref": {"actor": {"policy_loss": {"loss_mode": "sdpo"}, "self_distillation": sd}}}
     )

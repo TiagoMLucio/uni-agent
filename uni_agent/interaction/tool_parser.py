@@ -333,9 +333,9 @@ class HermesToolParser:
 
 
 class SweStarXMLToolParser(XMLToolParser):
-    """SWE-Star's notation: a bare ``<function=...></function>`` with no ``<tool_call>``
-    wrapper. Only needed to replay models distilled from that scaffold; the wrapped form
-    is what our own rollouts emit."""
+    """A bare ``<function=...></function>`` with no ``<tool_call>`` wrapper. Only needed to
+    replay models distilled from a scaffold that emits it; the wrapped form is what our own
+    rollouts emit."""
 
     def _get_function_calls(self, model_output: str) -> list[str]:
         return self.tool_call_function_regex.findall(model_output)

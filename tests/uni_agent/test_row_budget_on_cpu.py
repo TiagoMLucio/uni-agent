@@ -26,7 +26,7 @@ def _rows(segments, budget, warnings=None):
         opening_messages=[],
         mask_abnormal_exit_traj=False,
         emit_feedback=False,
-        chat_model=SimpleNamespace(max_model_len=budget),
+        chat_model=SimpleNamespace(max_model_len=budget, tools_schemas=None),
     )
     loop._segment_to_output = functools.partial(UniAgentLoop._segment_to_output, loop)
     trajectory = [SimpleNamespace(step_idx=i + 1, tool_results=[], exit_reason="finished") for i in range(len(segments))]

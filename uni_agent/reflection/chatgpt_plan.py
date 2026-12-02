@@ -4,7 +4,7 @@ A one-time browser login writes a credentials file (mode 0600); every call then 
 Refresh tokens rotate on each use, so the renewal runs under an exclusive lock on the file: whichever process holds
 it renews and rewrites the file, and the others read the new token.
 
-    python -m uni_agent.reflection.chatgpt_plan login [--out ~/.config/agentic-sdpo/chatgpt_plan.json]
+    python -m uni_agent.reflection.chatgpt_plan login [--out ~/.config/tact-sd/chatgpt_plan.json]
 
 Stdlib only, so the login runs on any machine with a browser.
 """
@@ -32,7 +32,7 @@ RESOURCE = "https://api.openai.com/v1"
 SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 APP_NAME = "uni-agent"
 PORT = 1455
-DEFAULT_PATH = "~/.config/agentic-sdpo/chatgpt_plan.json"
+DEFAULT_PATH = "~/.config/tact-sd/chatgpt_plan.json"
 #: a token this close to expiry is renewed before use
 MARGIN_S = 300.0
 
@@ -72,7 +72,8 @@ def _with_tokens(creds: dict, tokens: dict) -> dict:
 
 def access_token(path: str | os.PathLike) -> str:
     """A usable access token from the credentials file, renewing it (under the lock) when it is about to expire."""
-    path = Path(os.path.expanduser(str(path)))
+    # the file a link names: the renewal replaces it, never the link, and every name of it shares one lock
+    path = Path(os.path.realpath(os.path.expanduser(str(path))))
     if not path.is_file():
         raise PlanUnavailable(f"no ChatGPT plan credentials at {path}")
     with open(path.with_name(path.name + ".lock"), "a") as lock:

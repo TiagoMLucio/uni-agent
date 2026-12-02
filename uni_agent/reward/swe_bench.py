@@ -43,6 +43,42 @@ from uni_agent.tracing import (
 from uni_agent.utils import auto_await
 
 
+#: repos whose tests call httpbin.org, which the eval script serves from inside the container
+LOCAL_HTTPBIN_REPOS = frozenset({"psf/requests"})
+
+# The live site rate-limits, and the CA bundle old requests ship no longer verifies its certificate. The hosts
+# entry comes last, so a setup that fails leaves the tests on the live site.
+LOCAL_HTTPBIN_SETUP = r"""bash -e <<'LOCAL_HTTPBIN' || echo "local httpbin setup failed: the tests reach the real httpbin.org"
+D=/opt/local-httpbin
+PY=/opt/miniconda3/bin/python3
+mkdir -p $D && cd $D
+$PY -m pip install -q --disable-pip-version-check --no-warn-script-location --root-user-action=ignore --no-deps \
+    --target $D/pkgs httpbin==0.10.4 gunicorn==23.0.0 Flask==3.1.3 Werkzeug==3.1.9 Jinja2==3.1.6 MarkupSafe==3.0.4 \
+    itsdangerous==2.2.0 click==8.5.1 blinker==1.9.0 brotlicffi==1.2.1.0 cffi==2.1.1 pycparser==3.12 \
+    decorator==5.3.1 greenlet==2.0.2 six==1.17.0 packaging==26.3
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 30 -subj /CN=local-httpbin-ca 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout srv.key -out srv.csr -subj /CN=httpbin.org 2>/dev/null
+printf 'subjectAltName=DNS:httpbin.org,DNS:www.httpbin.org\nbasicConstraints=CA:FALSE\n' > ext.cnf
+openssl x509 -req -in srv.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out srv.crt -days 30 -extfile ext.cnf 2>/dev/null
+cat srv.crt ca.crt > chain.crt
+for bundle in /testbed/requests/cacert.pem "$(python -c 'import certifi; print(certifi.where())' 2>/dev/null)" \
+    /etc/ssl/certs/ca-certificates.crt; do
+  if [ -f "$bundle" ]; then cat ca.crt >> "$bundle"; fi
+done
+serve="env PYTHONPATH=$D/pkgs $PY -m gunicorn -D -w 4 -k gthread --threads 8 --timeout 120 httpbin:app"
+$serve -b 0.0.0.0:80
+$serve -b 0.0.0.0:443 --certfile $D/chain.crt --keyfile $D/srv.key
+for _ in $(seq 300); do
+  if curl -sf -o /dev/null --resolve httpbin.org:443:127.0.0.1 --cacert ca.crt https://httpbin.org/get; then break; fi
+  sleep 0.1
+done
+curl -sf -o /dev/null --resolve httpbin.org:443:127.0.0.1 --cacert ca.crt https://httpbin.org/get
+curl -sf -o /dev/null --resolve httpbin.org:80:127.0.0.1 http://httpbin.org/get
+echo "127.0.0.1 httpbin.org www.httpbin.org" >> /etc/hosts
+echo "local httpbin serves httpbin.org"
+LOCAL_HTTPBIN"""
+
+
 # fix: https://github.com/SWE-bench/SWE-bench/issues/518
 def _make_eval_script_list(instance, specs, env_name, repo_directory, base_commit, test_patch):
     """
@@ -83,6 +119,7 @@ def _make_eval_script_list(instance, specs, env_name, repo_directory, base_commi
     eval_commands += [
         reset_tests_command,
         apply_test_patch_command,
+        *([LOCAL_HTTPBIN_SETUP] if instance["repo"] in LOCAL_HTTPBIN_REPOS else []),
         f": '{START_TEST_OUTPUT}'",
         test_command,
         f": '{END_TEST_OUTPUT}'",

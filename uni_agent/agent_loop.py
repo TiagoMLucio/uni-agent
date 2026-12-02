@@ -1,7 +1,9 @@
 import asyncio
 import difflib
+import gzip
 import json
 import pickle
+import re
 import string
 import time
 import uuid
@@ -90,9 +92,21 @@ TOKEN_COUNTERS = frozenset({"num_cached_tokens", "num_prompt_tokens"})
 #: Exits where the engine, not the policy, ended the trajectory: kept and scored, but masked.
 ENGINE_EXITS = frozenset({"generation_timeout"})
 
+#: A checkpoint's weights, under .../global_step_<N>/.
+CKPT_STEP = re.compile(r"(?:^|/)global_step_(\d+)(?=/|$)")
+
 
 class EpisodeTimeoutError(Exception):
     """The turn loop outlived the episode's wall-clock backstop."""
+
+
+def model_identity(path) -> dict:
+    """The served model as a trajectory records it: a checkpoint by its step and any other local model by its folder's
+    name, a path being one user's own disk; a hub id as given."""
+    steps = CKPT_STEP.findall(str(path))
+    if steps:
+        return {"ckpt_step": int(steps[-1])}
+    return {"model": Path(str(path)).name if str(path).startswith("/") else path}
 
 
 def opening_messages(prompts: dict | None, raw_prompt, extra_info: dict | None) -> list[dict[str, str]]:
@@ -351,6 +365,7 @@ class UniAgentLoop(AgentLoopBase):
         self.setup_attempts = 0
         self.group = None
         self._group_published = False
+        self.global_steps = kwargs.get("global_steps")
         try:
             config_dict = self._init_rollout(sampling_params, **kwargs)
             self.group = self._task_group(config_dict, kwargs)
@@ -521,7 +536,7 @@ class UniAgentLoop(AgentLoopBase):
         size = int(self.config.actor_rollout_ref.rollout.n)
         if size < 2 or not kwargs.get("uid"):
             raise ValueError(
-                f"a digest call, a compared_notes call or all_fail_only reads a task's other attempts: rollout.n is "
+                f"a digest call, a success_hints call or all_fail_only reads a task's other attempts: rollout.n is "
                 f"{size}, uid {kwargs.get('uid')!r}"
             )
         return TaskGroup(Path(config_dict["log_dir"]) / "groups" / str(kwargs["uid"]), size, self.run_id)
@@ -602,7 +617,10 @@ class UniAgentLoop(AgentLoopBase):
             "data_source": kwargs.get("data_source"),
             "instance_id": reward_meta.get("instance_id"),
             "image": image,
-            "model": self.config.actor_rollout_ref.model.path,
+            **model_identity(self.config.actor_rollout_ref.model.path),
+            "global_steps": None if self.global_steps is None else int(self.global_steps),
+            # the rollout's index among its task's attempts
+            "attempt": None if kwargs.get("session_id") is None else int(kwargs["session_id"]),
         }
         self.identity = identity
         rollout_trace_update_trace(
@@ -720,6 +738,18 @@ class UniAgentLoop(AgentLoopBase):
             extra_fields=extra_fields,
         )
 
+    def _store_reflection_request(self, reflection: dict, request: dict) -> str:
+        """A deferred failure's reflector call, made by the trainer once the step's rollouts are done: its inputs, the
+        reflector config and the record the call appends to, beside the rollout's own result."""
+        path = self.output_dir / "reflection_request.json.gz"
+        body = {"reflection": reflection, "request": request, "identity": self.identity, "run_id": self.run_id,
+                "record_path": str(self.output_dir / "reflection.jsonl.gz")}
+        tmp = path.with_name(path.name + ".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+            json.dump(body, fh, ensure_ascii=False, default=str)
+        tmp.replace(path)
+        return str(path)
+
     async def _maybe_reflect(self, interaction_result: dict, config_dict: dict, validate: bool) -> dict[int, str]:
         """Run whole-trajectory hindsight reflection when enabled; returns {step_idx: hint}."""
         reflector = None
@@ -728,6 +758,10 @@ class UniAgentLoop(AgentLoopBase):
                 return {}
             config = build_reflection_config(config_dict["reflection"])
             if not config.enabled or validate:
+                return {}
+            # before the group's bookkeeping: every attempt of a task shares the step, so none waits on a sibling
+            step = getattr(self, "global_steps", None)
+            if config.last_step is not None and step is not None and int(step) > config.last_step:
                 return {}
             group = getattr(self, "group", None)
             if group is not None:
@@ -771,6 +805,16 @@ class UniAgentLoop(AgentLoopBase):
                     metrics[AGENT_METRIC_PREFIX + "reflect_skipped"] = float(bool(successes))
                     if successes:
                         return {}
+            if getattr(config, "deferred", False):
+                request = {"task": task, "turns": turns, "gold": gold, "feedback": feedback, "outcome": outcome,
+                           "agent_patch": (interaction_result.get("reward_extra_info") or {}).get("agent_patch") or ""}
+                if group is not None and config.reads_successes:
+                    request["success"] = (closest_success(request["agent_patch"], turns, await group.attempts(successes))
+                                          if successes else None)
+                interaction_result["reflection_request"] = await asyncio.to_thread(
+                    self._store_reflection_request, config_dict["reflection"], request)
+                metrics[AGENT_METRIC_PREFIX + "reflect_deferred"] = 1.0
+                return {}
             # the health fractions average only over rows that carry a key, so the 0 is written too
             metrics["reflect_failed"] = 0.0
             reflector = load_reflector(
@@ -1125,6 +1169,8 @@ class UniAgentLoop(AgentLoopBase):
             # what the rollout actually opened with, which is not the dataset column once the
             # config composes it; every offline reconstruction reads this
             "raw_prompt": self.opening_messages,
+            # the declarations the student's prompt was rendered with, which a reprompting teacher renders with too
+            "tools_schemas": self.chat_model.tools_schemas,
             # AgentLoopMetrics is a fixed schema the sync trainer never surfaces, so the
             # per-trajectory timings ride along here instead
             "timings": {
@@ -1137,6 +1183,9 @@ class UniAgentLoop(AgentLoopBase):
         if self.emit_feedback:
             reward_extra_info = interaction_result.get("reward_extra_info") or {}
             shared_extra["reward_extra_info"] = {"feedback": reward_extra_info.get("feedback")}
+        # the trainer's reflection phase writes this trajectory's hints from it
+        if interaction_result.get("reflection_request"):
+            shared_extra["reflection_request"] = interaction_result["reflection_request"]
 
         # Fall back to the single final buffer when no segments were recorded; keep only
         # segments that actually produced tokens.

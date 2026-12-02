@@ -166,7 +166,7 @@ class AgentInteraction:
         :param max_observation_length: chars kept of one tool observation, split head and tail.
         :param observation_role: role carrying tool output. ``"tool"`` (default) is
         what our own rollouts emit. ``"user"`` renders observations as user turns via
-        ``observation_template``, which is the OpenHands-style scaffold some distilled
+        ``observation_template``, the user-turn scaffold some distilled
         checkpoints were trained on; replaying them any other way is off-distribution.
         """
         self.env = env

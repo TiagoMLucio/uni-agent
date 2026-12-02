@@ -58,6 +58,8 @@ STALL = object()
 #: the ChatGPT plan's requests (a client whose key is a plan's access token), and which plan's token each used
 plan_seen = []
 plan_keys = []
+#: what a response names as the model that served it: the plan's, and the suffix an endpoint adds to the model asked
+PLAN_SERVED, SNAPSHOT = "gpt-6-luna-2026-11-20", "-served"
 
 
 def plan_usage():
@@ -76,7 +78,7 @@ def fake_openai(replies, seen, plan=()):
             yield types.SimpleNamespace(type="response.output_text.delta", delta=reply[start:start + 7])
         yield types.SimpleNamespace(type="response.output_text.done", text=reply)
         yield types.SimpleNamespace(type="response.completed", response=types.SimpleNamespace(
-            output_text="", usage=plan_usage(), status="completed"))
+            output_text="", usage=plan_usage(), status="completed", model=PLAN_SERVED))
 
     class PlanResponses:
         async def create(self, **kwargs):
@@ -98,7 +100,8 @@ def fake_openai(replies, seen, plan=()):
                 input_tokens=100, output_tokens=40,
                 input_tokens_details=types.SimpleNamespace(cached_tokens=10),
                 output_tokens_details=types.SimpleNamespace(reasoning_tokens=30))
-            return types.SimpleNamespace(output_text=reply, usage=usage, status="completed")
+            return types.SimpleNamespace(output_text=reply, usage=usage, status="completed",
+                                         model=f"{kwargs['model']}{SNAPSHOT}")
 
     class Completions:
         async def create(self, **kwargs):
@@ -109,7 +112,7 @@ def fake_openai(replies, seen, plan=()):
             usage = types.SimpleNamespace(prompt_tokens=200, completion_tokens=80, prompt_tokens_details=None,
                                           completion_tokens_details=None)
             choice = types.SimpleNamespace(message=types.SimpleNamespace(content=reply), finish_reason="stop")
-            return types.SimpleNamespace(choices=[choice], usage=usage)
+            return types.SimpleNamespace(choices=[choice], usage=usage, model=f"{kwargs['model']}{SNAPSHOT}")
 
     class AsyncOpenAI:
         def __init__(self, **kwargs):
@@ -131,7 +134,7 @@ def fake_openai(replies, seen, plan=()):
 
 
 def reflect(monkeypatch, replies, turns=TURNS, feedback="1 failed", agent_patch="diff --git a/a.py b/a.py\n+y",
-            policy=None, raises=None, plan=(), reflector=None, **over):
+            policy=None, raises=None, plan=(), reflector=None, record_path=None, **over):
     seen = []
     plan_seen.clear()
     plan_keys.clear()
@@ -141,7 +144,7 @@ def reflect(monkeypatch, replies, turns=TURNS, feedback="1 failed", agent_patch=
         "calls": [{"id": "luna", "system": "sys", "parse": "hints",
                    "user": "{task}|{first}-{last}|{turns}|{agent_patch}|{gold}|{feedback}"}],
         **over})
-    r = reflector or ApiReflector(policy or Policy(), cfg)
+    r = reflector or ApiReflector(policy or Policy(), cfg, record_path=record_path)
 
     def run():
         return asyncio.run(r.reflect_trajectory(task=TASK, turns=turns, gold="diff --git a/a.py b/a.py\n+x",
@@ -208,8 +211,8 @@ def test_the_ladder_cuts_only_the_failed_attempt(monkeypatch):
         [json.dumps({"failure": "f", "notes": [note], "no_note_reason": ""})], seen, ()))
     cfg = ApiReflector.Config(name="openai", model="gpt-6-luna", enabled=True, max_output_tokens=2_000,
                               include_agent_patch=False, calls=[
-        {"id": "compare", "system": "sys", "parse": "compared_notes", "user": "{turns}|{success}|{feedback}"},
-        {"id": "reference", "system": "sys", "parse": "reference_notes", "user": "{turns}|{gold}"}])
+        {"id": "success", "system": "sys", "parse": "success_hints", "user": "{turns}|{success}|{feedback}"},
+        {"id": "reference", "system": "sys", "parse": "reference_hints", "user": "{turns}|{gold}"}])
     write = ("Write it.</think>\n<tool_call>\n<function=str_replace_editor>\n"
              "<parameter=command>\ncreate\n</parameter>\n"
              "<parameter=path>\n/a.py\n</parameter>\n<parameter=file_text>\n" + "w" * 20_000 + "\n</parameter>\n"
@@ -248,8 +251,8 @@ def test_a_comparison_that_fits_nowhere_is_written_from_the_reference_fix(monkey
         [json.dumps({"failure": "f", "notes": [note], "no_note_reason": ""})], seen, ()))
     cfg = ApiReflector.Config(name="openai", model="gpt-6-luna", enabled=True, max_output_tokens=2_000,
                               include_agent_patch=False, calls=[
-        {"id": "compare", "system": "sys", "parse": "compared_notes", "user": "{turns}|{success}|{feedback}"},
-        {"id": "reference", "system": "sys", "parse": "reference_notes", "user": "{turns}|{gold}|{feedback}"}])
+        {"id": "success", "system": "sys", "parse": "success_hints", "user": "{turns}|{success}|{feedback}"},
+        {"id": "reference", "system": "sys", "parse": "reference_hints", "user": "{turns}|{gold}|{feedback}"}])
     success = {"turns": [{"step": 1, "response": "q" * 9_000 + "</think>", "tools": []}], "agent_patch": ""}
     r = ApiReflector(Policy(max_model_len=3_000), cfg)
     gold = "diff --git a/a.py b/a.py\n+fixed"
@@ -474,6 +477,39 @@ def test_chat_completions_endpoint(monkeypatch):
     assert r.call_metrics()["reflect_input_tokens"] == 200 and r.call_metrics()["reflect_output_tokens"] == 80
 
 
+def records(path) -> list[dict]:
+    import gzip
+    with gzip.open(path, "rt") as fh:
+        return [json.loads(line) for line in fh]
+
+
+def served(record) -> tuple:
+    return record["model"], record["served_model"], record["plan"], record["schema"]
+
+
+def test_each_call_records_the_model_that_served_it_and_its_parser(monkeypatch, tmp_path):
+    path = tmp_path / "reflection.jsonl.gz"
+    reflect(monkeypatch, ["not json", answer((1, "ok"))], record_path=path)
+    assert [served(record) for record in records(path)] == [("gpt-6-luna", "gpt-6-luna-served", None, "hints")] * 2
+
+
+def test_the_endpoint_a_deferred_writer_uses_records_the_model_it_serves(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "k")
+    path = tmp_path / "reflection.jsonl.gz"
+    reflect(monkeypatch, [answer((1, "ok"))], base_url="https://api.deepinfra.com/v1/openai",
+            api_key_env="DEEPINFRA_API_KEY", model="Qwen/Qwen3.8-27B-FP8", record_path=path)
+    assert [served(record) for record in records(path)] == [
+        ("Qwen/Qwen3.8-27B-FP8", "Qwen/Qwen3.8-27B-FP8-served", None, "hints")]
+
+
+def test_a_failed_call_records_no_server(monkeypatch, tmp_path):
+    path = tmp_path / "reflection.jsonl.gz"
+    reflect(monkeypatch, [RuntimeError("401")], raises=ReflectionFailed, record_path=path)
+    [record] = records(path)
+    assert (record["model"], record["served_model"], record["plan"], record["schema"], record["error"]) == (
+        "gpt-6-luna", None, None, "hints", "RuntimeError('401')"), "model is the writer's on every row"
+
+
 def test_invalid_turns_skipped_and_unusable_redrawn(monkeypatch):
     hints, seen, _ = reflect(monkeypatch, ["not json", answer((9, "no such turn"), (1, "ok"))], max_selected_turns=1)
     assert hints == {1: "ok"} and len(seen) == 2
@@ -681,6 +717,25 @@ def test_a_plan_folder_is_read_on_every_call_in_name_order(monkeypatch, plan, tm
     hints, seen, r = reflect(monkeypatch, [answer((1, "api"))], plan=[answer((1, "plan"))], reflector=r, **plans)
     assert hints == {1: "plan"} and plan_keys == [f"plan-token:{spare}"]
     assert sorted(p.name for p in logins.iterdir()) == ["first.json", "spare.json"]
+
+
+def test_a_plan_call_records_the_plan_by_its_name_and_never_its_login(monkeypatch, plan, tmp_path):
+    from uni_agent.reflection import api
+    monkeypatch.setattr(api, "PLAN_REST_S", 60.0)
+    folder, _ = plan_folder(tmp_path, [("10-first.json", "first.json"), ("20-spare.json", "spare.json")])
+    path = tmp_path / "reflection.jsonl.gz"
+    spent = RateLimitError("5-hour cap", code="subscription_sharing_usage_limit_exceeded")
+    reflect(monkeypatch, [answer((1, "api"))], plan=[answer((1, "first"))], record_path=path,
+            **{**plan, "plan_credentials": str(folder)})
+    reflect(monkeypatch, [answer((1, "api"))], plan=[spent, answer((1, "spare"))], record_path=path,
+            **{**plan, "plan_credentials": str(folder)})
+    found = records(path)
+    assert [served(record) for record in found] == [("gpt-6-luna", PLAN_SERVED, "10-first", "hints"),
+                                                    ("gpt-6-luna", PLAN_SERVED, "20-spare", "hints")]
+    assert not any("plan-token" in json.dumps(record) or "logins" in json.dumps(record) for record in found)
+    # a login file named directly is its plan by its own name
+    reflect(monkeypatch, [answer((1, "api"))], plan=[answer((1, "plan"))], record_path=path, **plan)
+    assert records(path)[-1]["plan"] == "chatgpt_plan"
 
 
 def test_an_empty_plan_folder_waits_and_never_uses_the_api(monkeypatch, plan, tmp_path):

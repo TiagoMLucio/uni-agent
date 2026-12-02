@@ -74,6 +74,8 @@ class BaseReflectionConfig(BaseModel):
     name: str
     enabled: bool = False
     failed_only: bool = True
+    #: the last training step whose failures are reflected on; a later step's rollouts get no notes (None: every step)
+    last_step: int | None = Field(default=None, ge=1)
     #: reflect a failure only when every attempt at its task failed: the task's attempts (rollout.n) are awaited first
     all_fail_only: bool = False
     #: terminations (`stuck`, `max_step_limit`, ...) left unhinted; skips the reflector calls too

@@ -8,20 +8,21 @@ import sys
 import pytest
 
 from uni_agent.reflection.api import SUCCESS_PATCH_CHARS, ApiReflector
+from uni_agent.reflection.base import ReflectionFailed
 from uni_agent.reflection.facts import closest_success
 from uni_agent.reflection.group import TaskGroup
 
 from .test_reflection_api_on_cpu import TASK, TURNS, Policy, fake_openai
 from .test_reflection_group_on_cpu import attempt, fast_polls  # noqa: F401
 
-COMPARE_CALL = {"id": "compare", "parse": "compared_notes", "system": "sys", "user": "{task}|{turns}|{success}"}
-REFERENCE_CALL = {"id": "reference", "parse": "reference_notes", "system": "sys", "user": "{task}|{turns}|{gold}"}
+SUCCESS_CALL = {"id": "success", "parse": "success_hints", "system": "sys", "user": "{task}|{turns}|{success}"}
+REFERENCE_CALL = {"id": "reference", "parse": "reference_hints", "system": "sys", "user": "{task}|{turns}|{gold}"}
 
 
-def compare_config(**over):
+def success_config(**over):
     return ApiReflector.Config(**{"name": "openai", "model": "gpt-6-luna", "enabled": True, "max_selected_turns": 5,
                                   "include_agent_patch": False, "include_exec_feedback": False,
-                                  "calls": [COMPARE_CALL, REFERENCE_CALL], **over})
+                                  "calls": [SUCCESS_CALL, REFERENCE_CALL], **over})
 
 
 def patch(path, start, text="x"):
@@ -63,7 +64,7 @@ def test_tests_and_scripts_do_not_make_two_attempts_close():
 
 
 def test_a_success_reads_as_its_reasoning_with_the_first_lines_of_each_call_and_output():
-    reflector = ApiReflector(Policy(), compare_config())
+    reflector = ApiReflector(Policy(), success_config())
     success = {"agent_patch": patch("pkg/a.py", 40), "turns": [
         turn(1, "cd /repo && python - <<'EOF'\nimport pkg\nprint(pkg.f())\nEOF", thought="<think>\nThe cause is in f.",
              observation="Observation:\nfirst line\nmiddle\n\nlast line"),
@@ -84,36 +85,73 @@ def test_a_success_reads_as_its_reasoning_with_the_first_lines_of_each_call_and_
 # --- the call a failure gets -----------------------------------------------------------------------
 
 
-def reply(*turns, compared=True):
-    note = {"quote": "q", "reason": "r", **({"success_turn": "P3"} if compared else {})}
+def reply(*turns, success=True):
+    note = {"quote": "q", "reason": "r", **({"success_turn": "P3"} if success else {})}
     return json.dumps({"failure": "it stopped early", "no_note_reason": "",
                        "notes": [{"turn": t, **note, "note": f"note {t}"} for t in turns]})
 
 
-def test_a_task_with_a_success_gets_the_compare_call_and_a_task_with_none_the_reference_call(monkeypatch):
+def test_a_task_with_a_success_gets_the_success_call_and_a_task_with_none_the_reference_call(monkeypatch):
     success = {"turns": [turn(7, "ls")], "agent_patch": patch("pkg/a.py", 1)}
-    for given, compared, tail in ((success, True, "</successful_attempt>"), (None, False, "|```diff\ng\n```")):
+    for given, success_read, tail in ((success, True, "</successful_attempt>"), (None, False, "|```diff\ng\n```")):
         seen = []
-        monkeypatch.setitem(sys.modules, "openai", fake_openai([reply(1, 2, compared=compared)], seen))
-        reflector = ApiReflector(Policy(), compare_config())
+        monkeypatch.setitem(sys.modules, "openai", fake_openai([reply(1, 2, success=success_read)], seen))
+        reflector = ApiReflector(Policy(), success_config())
         hints = asyncio.run(reflector.reflect_trajectory(task=TASK, turns=TURNS, gold="g", feedback="f", success=given))
         assert hints == {1: "note 1", 2: "note 2"}
-        assert ("### P7" in seen[0]["input"]) is compared and tail in seen[0]["input"]
+        assert ("### P7" in seen[0]["input"]) is success_read and tail in seen[0]["input"]
         wanted = seen[0]["text"]["format"]["schema"]["properties"]["notes"]["items"]["required"]
-        assert ("success_turn" in wanted) is compared
+        assert ("success_turn" in wanted) is success_read
+
+
+def test_a_hint_for_the_start_is_one_note_at_the_first_turn(monkeypatch):
+    first = TURNS[0]["step"]
+    monkeypatch.setitem(sys.modules, "openai", fake_openai([reply(first, 2)], []))
+    reflector = ApiReflector(Policy(), success_config(max_selected_turns=1))
+    hints = asyncio.run(reflector.reflect_trajectory(task=TASK, turns=TURNS, gold="g", feedback="f", success=None))
+    assert hints == {first: f"note {first}"}
+
+
+NO_NOTE = json.dumps({"failure": "it stopped early", "notes": [], "no_note_reason": "nothing to add"})
+UNREADABLE = ("I would look at the parser first.",
+              json.dumps({"failure": "f", "hints": [{"turn": 1, "note": "n"}], "no_note_reason": ""}),
+              json.dumps({"failure": "f", "notes": [{"turn": 1, "hint": "h"}], "no_note_reason": ""}))
+
+
+def test_a_reply_the_parser_cannot_read_fails_the_call_and_one_with_no_note_is_empty(monkeypatch):
+    """Prose, or the answer under other field names, at every draw is a failed call; a reply that parses to no note, or
+    to notes the parser drops, is an empty one. Either is drawn once more first."""
+    for given in UNREADABLE:
+        seen = []
+        monkeypatch.setitem(sys.modules, "openai", fake_openai([given], seen))
+        reflector = ApiReflector(Policy(), success_config())
+        call = reflector.reflect_trajectory(task=TASK, turns=TURNS, gold="g", feedback="f", success=None)
+        with pytest.raises(ReflectionFailed, match="no reply the parser could read"):
+            asyncio.run(call)
+        assert len(seen) == 2, given
+    for given in (NO_NOTE, reply(99, success=False)):
+        seen = []
+        monkeypatch.setitem(sys.modules, "openai", fake_openai([given], seen))
+        reflector = ApiReflector(Policy(), success_config())
+        assert asyncio.run(reflector.reflect_trajectory(task=TASK, turns=TURNS, gold="g", feedback="f")) == {}
+        assert len(seen) == 2, given
+    # one readable draw among unreadable ones makes the call empty, not failed
+    monkeypatch.setitem(sys.modules, "openai", fake_openai([UNREADABLE[0], NO_NOTE], []))
+    reflector = ApiReflector(Policy(), success_config())
+    assert asyncio.run(reflector.reflect_trajectory(task=TASK, turns=TURNS, gold="g", feedback="f")) == {}
 
 
 def test_the_two_calls_come_in_order_without_a_digest_and_only_the_first_names_the_success():
-    assert compare_config().reads_successes
-    assert not compare_config(calls=[dict(REFERENCE_CALL, parse="grouped_notes")]).reads_successes
+    assert success_config().reads_successes
+    assert not success_config(calls=[dict(REFERENCE_CALL, parse="grouped_notes")]).reads_successes
     with pytest.raises(ValueError, match="names {success}"):
-        compare_config(calls=[COMPARE_CALL, dict(REFERENCE_CALL, user="{task}|{success}")])
+        success_config(calls=[SUCCESS_CALL, dict(REFERENCE_CALL, user="{task}|{success}")])
     with pytest.raises(ValueError, match="names {success}"):
-        compare_config(calls=[dict(COMPARE_CALL, user="{task}|{gold}"), REFERENCE_CALL])
+        success_config(calls=[dict(SUCCESS_CALL, user="{task}|{gold}"), REFERENCE_CALL])
     with pytest.raises(ValueError, match="failed_only stays on"):
-        compare_config(failed_only=False)
+        success_config(failed_only=False)
     with pytest.raises(ValueError):
-        compare_config(calls=[REFERENCE_CALL, COMPARE_CALL])
+        success_config(calls=[REFERENCE_CALL, SUCCESS_CALL])
 
 
 # --- the agent loop's step (imports verl) -----------------------------------------------------------
@@ -137,7 +175,7 @@ def run_group(monkeypatch, tmp_path, rewards):
 
     log = []
     monkeypatch.setattr(agent_loop, "load_reflector", lambda *a, **k: StubReflector(log))
-    block = compare_config().model_dump()
+    block = success_config().model_dump()
     attempts = [attempt(tmp_path, f"a{i}", r, log, size=len(rewards)) for i, r in enumerate(rewards)]
 
     async def go():
@@ -157,7 +195,23 @@ def test_a_failure_reads_a_successful_sibling_and_a_task_with_none_reads_none(mo
     assert all(r["metrics"]["agent/reflect_success"] == 0.0 for r in results)
 
 
-def test_a_compare_call_makes_the_attempts_of_a_task_meet(tmp_path):
+def test_the_loop_counts_a_writer_nothing_can_read_as_failed_and_a_reply_with_no_note_as_empty(monkeypatch, tmp_path):
+    """The flags the trainer's writer check reads."""
+    import types
+
+    from .test_reflection_on_cpu import _maybe_reflect, _traj_step
+
+    block = success_config().model_dump()
+    quiet = types.SimpleNamespace(critical=lambda _m: None)
+    for given, flags in ((UNREADABLE[0], (1.0, 0.0)), (UNREADABLE[2], (1.0, 0.0)), (NO_NOTE, (0.0, 1.0)),
+                         (reply(0, success=False), (0.0, 0.0))):
+        monkeypatch.setitem(sys.modules, "openai", fake_openai([given], []))
+        hints, _, result = _maybe_reflect(tmp_path, block, [_traj_step(0)], logger=quiet)
+        assert (result["metrics"]["reflect_failed"], result["metrics"]["reflect_empty"]) == flags, given
+        assert bool(hints) is (flags == (0.0, 0.0))
+
+
+def test_a_success_call_makes_the_attempts_of_a_task_meet(tmp_path):
     import types
 
     from uni_agent.agent_loop import UniAgentLoop
@@ -165,6 +219,6 @@ def test_a_compare_call_makes_the_attempts_of_a_task_meet(tmp_path):
     loop = types.SimpleNamespace(
         config=types.SimpleNamespace(actor_rollout_ref=types.SimpleNamespace(rollout=types.SimpleNamespace(n=8))),
         run_id="r")
-    block = {"reflection": compare_config().model_dump(), "log_dir": str(tmp_path)}
+    block = {"reflection": success_config().model_dump(), "log_dir": str(tmp_path)}
     assert isinstance(UniAgentLoop._task_group(loop, block, {"uid": "u"}), TaskGroup)
     assert UniAgentLoop._task_group(loop, block, {"uid": "u", "validate": True}) is None

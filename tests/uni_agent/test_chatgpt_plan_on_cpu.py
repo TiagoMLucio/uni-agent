@@ -43,6 +43,18 @@ def test_a_stale_token_is_renewed_and_the_rotated_refresh_token_kept(tmp_path, m
     assert chatgpt_plan.access_token(path) == "new" and len(calls) == 1
 
 
+def test_a_renewal_through_a_link_rewrites_the_file_it_names_and_keeps_the_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(chatgpt_plan, "_post_form",
+                        lambda *a, **k: {"access_token": "new", "refresh_token": "r2", "expires_in": 3600})
+    real = write_creds(tmp_path, 60)
+    (tmp_path / "plans").mkdir()
+    link = tmp_path / "plans" / "10-main.json"
+    link.symlink_to("../chatgpt_plan.json")
+    assert chatgpt_plan.access_token(link) == "new"
+    assert link.is_symlink() and json.loads(real.read_text())["access_token"] == "new"
+    assert (tmp_path / "chatgpt_plan.json.lock").exists() and not (tmp_path / "plans" / "10-main.json.lock").exists()
+
+
 def test_a_refused_renewal_leaves_the_file_and_turns_the_plan_off(tmp_path, monkeypatch):
     def refused(url, fields, timeout=30.0):
         raise chatgpt_plan.PlanUnavailable("token endpoint refused (400): refresh_token_reused")

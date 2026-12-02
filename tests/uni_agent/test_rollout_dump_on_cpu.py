@@ -112,3 +112,41 @@ def test_a_failed_dump_keeps_the_scored_row(tmp_path, monkeypatch):
     loop = _loop(tmp_path, monkeypatch)
     assert _run(loop) == [("scored", -100)], "the dump failure must not replace the row with a dummy"
     assert "Rollout dump not written" in (tmp_path / loop.run_id / "run.log").read_text()
+
+
+def _identity(loop, log_dir, **kwargs):
+    try:
+        asyncio.run(loop.run({}, raw_prompt=[], **kwargs))
+    finally:
+        async_logging.cleanup_handlers(loop.run_id)
+    return json.loads((log_dir / loop.run_id / "interaction_result.json").read_text())["identity"]
+
+
+def test_the_identity_names_the_training_step_and_the_attempt(tmp_path, monkeypatch):
+    loop = _loop(tmp_path, monkeypatch)
+    identity = _identity(loop, tmp_path, uid="u1", global_steps=7, session_id=3)
+    assert identity["uid"] == "u1" and identity["model"] == "m"
+    assert identity["global_steps"] == 7 and identity["attempt"] == 3 and "ckpt_step" not in identity
+
+
+def test_a_checkpoint_is_named_by_its_step_not_by_its_path(tmp_path, monkeypatch):
+    loop = _loop(tmp_path, monkeypatch)
+    loop.config.actor_rollout_ref.model.path = "/proj/users/someone/ckpt/run/global_step_20/actor/huggingface"
+    identity = _identity(loop, tmp_path, uid="u1", global_steps=20, session_id=0, validate=True)
+    assert identity["ckpt_step"] == 20 and "model" not in identity
+    assert identity["global_steps"] == 20 and identity["attempt"] == 0 and identity["uid"] == "u1"
+    assert "/proj" not in json.dumps(identity)
+
+
+def test_a_local_model_is_named_by_its_folder_not_by_its_path(tmp_path, monkeypatch):
+    loop = _loop(tmp_path, monkeypatch)
+    loop.config.actor_rollout_ref.model.path = "/proj/users/someone/models/Some-7B/"
+    identity = _identity(loop, tmp_path, uid="u1")
+    assert identity["model"] == "Some-7B" and "/proj" not in json.dumps(identity)
+
+
+def test_a_rollout_outside_the_trainer_leaves_the_step_and_the_attempt_unknown(tmp_path, monkeypatch):
+    loop = _loop(tmp_path, monkeypatch)
+    loop.config.actor_rollout_ref.model.path = "Qwen/Qwen3.5-4B"
+    identity = _identity(loop, tmp_path)
+    assert identity["model"] == "Qwen/Qwen3.5-4B" and identity["global_steps"] is None and identity["attempt"] is None

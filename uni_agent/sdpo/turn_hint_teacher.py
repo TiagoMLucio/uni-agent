@@ -161,6 +161,15 @@ class TurnHintTeacher(SDPOTeacher):
             ids = hint_user_turn_ids(self.tokenizer, text, self.template_kwargs)
         return torch.tensor(ids, dtype=torch.int64)
 
+    def prepare(self, extra_fields: list[dict]) -> dict:
+        """The hints of the failures whose reflection was deferred to this point, written on the job's own reflector
+        servers while the policy's engines sleep."""
+        if not any(ef.get("reflection_request") for ef in extra_fields):
+            return {}
+        from uni_agent.reflection.deferred import reflect_rows
+
+        return reflect_rows(extra_fields, self.tokenizer)
+
     def build(self, inputs: TeacherInputs) -> TurnHintBatch:
         from verl.utils.debug_breakpoints import should_break
 

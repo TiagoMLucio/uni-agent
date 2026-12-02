@@ -106,7 +106,7 @@ def _converted(exit_reason):
         config=types.SimpleNamespace(actor_rollout_ref=types.SimpleNamespace(
             rollout=types.SimpleNamespace(prompt_length=64, response_length=64))),
         opening_messages=[], mask_abnormal_exit_traj=False, emit_feedback=False,
-        chat_model=types.SimpleNamespace(max_model_len=10**9),
+        chat_model=types.SimpleNamespace(max_model_len=10**9, tools_schemas=None),
     )
     loop._segment_to_output = functools.partial(UniAgentLoop._segment_to_output, loop)
     cache = {"prompt_ids": [1, 2, 3, 4], "response_mask": [1, 1], "response_logprobs": [], "turn_spans": [[1, 2, 4]]}
@@ -204,7 +204,8 @@ def _hung_loop(tmp_path, monkeypatch, ledger, configured=None):
 
     loop._init_config = lambda *_args, **_kwargs: config
     loop._init_chat_model = lambda _cfg: types.SimpleNamespace(
-        set_tools_schemas=lambda _s: None, prepare_rollout_cache=cache, max_completion_tokens=8, max_model_len=64)
+        set_tools_schemas=lambda _s: None, tools_schemas=None, prepare_rollout_cache=cache, max_completion_tokens=8,
+        max_model_len=64)
     loop._init_tools_manager = lambda **_kwargs: types.SimpleNamespace(tools_schemas=[], tools=[])
     loop._init_skills_manager = lambda _cfg: None
     loop._init_condense = lambda _cfg: (None, {})

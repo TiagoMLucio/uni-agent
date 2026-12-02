@@ -632,6 +632,26 @@ def test_skip_exit_reasons_skips_the_reflector_call(tmp_path):
     assert hints == {0: "run the failing test"}
 
 
+def test_last_step_ends_the_reflection_after_it(tmp_path, monkeypatch):
+    """A step past ``last_step`` queries no reflector; its own step and the steps before it are reflected on."""
+    from uni_agent.agent_loop import UniAgentLoop
+
+    seen = []
+    real = UniAgentLoop._maybe_reflect
+
+    async def with_step(self, *args, **kwargs):
+        self.global_steps = seen[-1]
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(UniAgentLoop, "_maybe_reflect", with_step)
+    for step, hinted in ((19, True), (20, False), (None, True)):
+        seen.append(step)
+        hints, model, _ = _maybe_reflect(tmp_path, {"enabled": True, "last_step": 19}, [_traj_step(0)])
+        assert bool(hints) is hinted and bool(model.messages) is hinted, step
+    with __import__("pytest").raises(ValueError):
+        _config(last_step=0)
+
+
 def test_the_call_metrics_reach_the_interaction_result(tmp_path):
     """Zeros included: a step where nothing was over budget must read 0, not go missing."""
     hints, _, result = _maybe_reflect(tmp_path, {"enabled": True}, [_traj_step(0)])

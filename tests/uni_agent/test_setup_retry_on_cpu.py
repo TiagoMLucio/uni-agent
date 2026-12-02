@@ -48,7 +48,8 @@ def _loop(ledger, fail_times, exc=TimeoutError):
 
     loop = types.SimpleNamespace(
         env=FlakyEnv(ledger, fail_times, exc),
-        chat_model=types.SimpleNamespace(set_tools_schemas=lambda _s: None, prepare_rollout_cache=cache),
+        chat_model=types.SimpleNamespace(set_tools_schemas=lambda _s: None, tools_schemas=None,
+                                     prepare_rollout_cache=cache),
         tools_manager=types.SimpleNamespace(tools_schemas=[], tools=[]),
         skills_manager=None,
         interaction=types.SimpleNamespace(env=None, messages=[]),
