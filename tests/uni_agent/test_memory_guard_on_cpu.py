@@ -106,11 +106,14 @@ def test_a_sandbox_without_a_data_cap_is_not_guarded():
 def test_the_tree_is_the_same_either_way(monkeypatch, children_lists):
     root = subprocess.Popen(["bash", "-c", "sleep 30 & sleep 30 & wait"])
     try:
-        time.sleep(0.3)
         if not children_lists:
             exists = deployment_module.os.path.exists
             monkeypatch.setattr(deployment_module.os.path, "exists", lambda p: False if p.endswith("/children") else exists(p))
-        parents = deployment_module._parents(root.pid)
+        # bash may run a startup hook of its own before the two sleeps are its only children
+        deadline = time.monotonic() + 10
+        while sorted((parents := deployment_module._parents(root.pid)).values()) != [root.pid, root.pid] \
+                and time.monotonic() < deadline:
+            time.sleep(0.1)
         assert sorted(parents.values()) == [root.pid, root.pid]
         assert sorted(parents) == sorted(deployment_module._process_tree(root.pid))
     finally:
