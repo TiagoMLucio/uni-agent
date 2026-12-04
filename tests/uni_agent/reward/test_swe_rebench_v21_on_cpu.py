@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 
+import pexpect
 import pytest
 from swerex.exceptions import CommandTimeoutError
 from uni_agent.reward import swe_rebench_v21 as v21
@@ -92,7 +93,7 @@ class FakeEnv:
         self.closed = True
 
 
-def run_spec(sibling, raw_patch, monkeypatch, started=None, **kwargs):
+def run_spec(sibling, raw_patch, monkeypatch, started=None, extracted=None, **kwargs):
     agent = FakeEnv()
     spec = v21.SWERebenchV21RewardSpec(
         run_id="t", env=agent, env_config={"deployment": {}},
@@ -102,6 +103,8 @@ def run_spec(sibling, raw_patch, monkeypatch, started=None, **kwargs):
     )
 
     async def extract(*args):
+        if extracted is not None:
+            extracted.append(args)
         if isinstance(raw_patch, Exception):
             raise raw_patch
         return raw_patch
@@ -189,25 +192,50 @@ def test_a_test_run_past_the_limit_is_graded_unresolved_and_kept(monkeypatch):
     assert "did not finish within the time limit of 300 seconds" in result["reward_extra_info"]["feedback"]
 
 
-@pytest.mark.parametrize("printed, graded", [
-    ("fatal: not a git repository (or any of the parent directories): .git", True),
-    ("bash: cd: /werkzeug: No such file or directory", True),
-    ("bash: /tmp/.uniagent_gitattributes: No such file or directory", False),
-    ("fatal: unable to write new index file", False)])
-def test_only_a_repository_without_its_git_metadata_is_graded_when_no_patch_comes_back(monkeypatch, printed, graded):
+def never_reached(printed):
+    return RuntimeError(f"the extraction never reached the diff: {printed}")
+
+
+@pytest.mark.parametrize("error, flag", [
+    (never_reached("fatal: not a git repository (or any of the parent directories): .git"), "repo_missing"),
+    (never_reached("bash: cd: /werkzeug: No such file or directory"), "repo_missing"),
+    (never_reached("bash: /tmp/.uniagent_gitattributes: No such file or directory"), "harvest_failed"),
+    (never_reached("fatal: unable to write new index file"), "harvest_failed"),
+    (ConnectionError("Cannot connect to host 127.0.0.1:41097"), "harvest_failed")])
+def test_a_patch_that_never_comes_back_is_graded_unresolved_without_a_sandbox(monkeypatch, error, flag):
     sibling = FakeEnv(verifier_files(True, "1\n"))
-    spec_started = []
-    _, resolved, result = run_spec(sibling, RuntimeError(f"the extraction never reached the diff: {printed}"),
-                                   monkeypatch, eval_timeout=300, started=spec_started,
+    spec_started, extracted = [], []
+    _, resolved, result = run_spec(sibling, error, monkeypatch, eval_timeout=300, started=spec_started,
+                                   extracted=extracted, agent_patch_diff_args="-U10",
                                    feedback={"enabled": True, "format": "diagnostic", "max_chars": 8000})
-    assert not resolved and result["eval_completed"] is graded and result["repo_missing"] is graded
+    assert not resolved and result["eval_completed"]
+    assert result["repo_missing"] is (flag == "repo_missing") and result["harvest_failed"] is (flag == "harvest_failed")
     assert not spec_started, "no sandbox is started for a grading that has nothing to run"
+    assert extracted == [()] and result["reward_extra_info"]["agent_patch"] == "", "the failed extraction is not rerun"
     feedback = result["reward_extra_info"]["feedback"]
-    assert ("Nothing graded: the repository or its git metadata (.git) was gone" in feedback) is graded
-    assert ("eval_error" in result["reward_extra_info"]) is not graded
+    assert ("the repository or its git metadata (.git) was gone" in feedback) is (flag == "repo_missing")
+    assert ("by the end of the attempt the sandbox's shell" in feedback) is (flag == "harvest_failed")
+    assert str(error) not in feedback, "the writer reads what was destroyed, not the exception"
+    assert "eval_error" not in result and "eval_error" not in result["reward_extra_info"]
+    if flag == "harvest_failed":
+        assert result["reward_extra_info"]["harvest_error"] == f"{type(error).__name__}: {error}"
 
 
-def test_a_grading_that_breaks_before_the_tests_stays_masked_and_names_why(monkeypatch):
+@pytest.mark.parametrize("error", [
+    CommandTimeoutError("timeout after 60 seconds while running command 'cd /werkzeug && git add -u'"),
+    TimeoutError(),
+    pexpect.TIMEOUT("Timeout exceeded.")])
+def test_a_patch_harvest_that_times_out_is_an_eval_error_and_names_why(monkeypatch, error):
+    spec_started = []
+    _, resolved, result = run_spec(FakeEnv(verifier_files(True, "1\n")), error, monkeypatch, eval_timeout=300,
+                                   started=spec_started)
+    assert not resolved and not result["eval_completed"]
+    assert not result["harvest_failed"] and not result["repo_missing"] and "harvest_error" not in result
+    assert not spec_started
+    assert f"patch harvest failed: {type(error).__name__}" in result["reward_extra_info"]["eval_error"]
+
+
+def test_a_grading_that_breaks_before_the_tests_is_an_eval_error_and_names_why(monkeypatch):
     class BrokenEnv(FakeEnv):
         async def write_file(self, path, content):
             raise OSError("out of pty devices")

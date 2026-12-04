@@ -173,7 +173,7 @@ def test_a_feedback_render_failure_reaches_the_metrics_only_when_reported():
     assert "feedback_render_failed" not in reward_metrics({}, source_edited=0.0)
 
 
-@pytest.mark.parametrize("flag", ["eval_timed_out", "repo_missing"])
+@pytest.mark.parametrize("flag", ["eval_timed_out", "repo_missing", "harvest_failed"])
 def test_a_grading_outcome_reaches_the_forwarded_metrics_only_when_reported(flag):
     assert reward_metrics({flag: True}, source_edited=0.0)[f"agent/{flag}"] == 1.0
     assert reward_metrics({flag: False}, source_edited=0.0)[f"agent/{flag}"] == 0.0

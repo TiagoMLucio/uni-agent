@@ -1,8 +1,11 @@
 """Abstract base for reward specs."""
 
+import asyncio
 import base64
 import re
 from abc import ABC, abstractmethod
+
+import pexpect
 
 #: Echoed only when the whole extraction chain ran. The side session issues its command with
 #: ``check="ignore"``, so swe-rex extracts no exit status, and the redirect creates the output
@@ -14,7 +17,25 @@ NO_REPOSITORY = re.compile(r"not a git repository|cd: [^:\n]+: No such file or d
 
 
 class NothingToGrade(Exception):
-    """The trajectory left no prediction to run the tests on; it is graded unresolved, not masked."""
+    """The trajectory left no prediction to run the tests on; it is graded unresolved, and the writer is told why."""
+
+
+def harvest_failure(e: Exception) -> dict:
+    """The result fields for a prediction that could not be taken from the agent's sandbox.
+
+    A timeout is a sandbox too slow to answer, with the prediction possibly intact, so it is an
+    ``eval_error``: the row trains as a failure but gets no hint. Anything else is the sandbox broken by
+    the end of the attempt (the repository, its git data, the shell, ``/tmp`` or the server process
+    gone) and leaves nothing to grade: ``repo_missing`` when the output says the repository is gone, ``harvest_failed``
+    otherwise, with the exception kept in ``harvest_error`` for the dump and out of the feedback.
+    """
+    reason = f"{type(e).__name__}: {e}"
+    # CommandTimeoutError is a TimeoutError, asyncio's is its own before 3.11, a side shell's startup raises pexpect's
+    if isinstance(e, (TimeoutError, asyncio.TimeoutError, pexpect.TIMEOUT)):
+        return {"eval_error": f"patch harvest failed: {reason}"}
+    if NO_REPOSITORY.search(str(e)):
+        return {"repo_missing": True}
+    return {"harvest_failed": True, "harvest_error": reason}
 
 
 def patch_extract_command(patch_file: str, diff_args: str = "", repo_dir: str = "/testbed") -> str:

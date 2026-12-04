@@ -98,7 +98,7 @@ def test_a_generation_timeout_ends_the_trajectory_as_its_own_exit():
     assert interaction.rollout_cache["prompt_ids"] == [1, 2]
 
 
-def _converted(exit_reason):
+def _converted(exit_reason, metrics=None, reward_score=1.0):
     import functools
 
     loop = types.SimpleNamespace(
@@ -112,9 +112,29 @@ def _converted(exit_reason):
     cache = {"prompt_ids": [1, 2, 3, 4], "response_mask": [1, 1], "response_logprobs": [], "turn_spans": [[1, 2, 4]]}
     result = {"trajectory": [types.SimpleNamespace(step_idx=1, tool_results=[], exit_reason=exit_reason)],
               "segments": [{"rollout_cache": cache, "prompt_messages": None}],
-              "rollout_cache": cache, "metrics": {}, "reward_score": 1.0}
+              "rollout_cache": cache, "metrics": metrics or {}, "reward_score": reward_score}
     (row,) = asyncio.run(UniAgentLoop.convert_to_agent_output(loop, result))
     return row
+
+
+def test_a_row_whose_grading_broke_trains_as_a_failure():
+    row = _converted("finished", metrics={"eval_completed": 0.0}, reward_score=0.0)
+    assert row.response_mask == [1, 1], "the policy produced it, so it trains like any failure"
+    assert row.reward_score == 0.0
+
+
+def test_the_writer_skips_a_row_whose_grading_broke(monkeypatch):
+    def no_reflector(*_args, **_kwargs):
+        raise AssertionError("hinting a trajectory whose eval never ran would teach against an unknown label")
+
+    monkeypatch.setattr(agent_loop_module, "load_reflector", no_reflector)
+    loop = types.SimpleNamespace(env=types.SimpleNamespace(privileged_context="g"),
+                                 logger=types.SimpleNamespace(critical=lambda _m: None))
+    step = types.SimpleNamespace(step_idx=1, exit_reason="finished", done=True, response="r", tool_results=[])
+    result = {"trajectory": [step], "reward_score": 0, "metrics": {"eval_completed": 0.0},
+              "rollout_cache": {"turn_spans": [[1, 0, 2]]}, "messages": []}
+    hints = asyncio.run(UniAgentLoop._maybe_reflect(loop, result, {"reflection": {"enabled": True}}, validate=False))
+    assert hints == {}
 
 
 def test_a_generation_timeout_row_is_scored_but_masked():

@@ -1024,6 +1024,10 @@ def render_diagnostic(result: dict, data: dict, *, max_chars=80000, neighbors=10
     if result.get("repo_missing"):
         summary.append("Nothing graded: the repository or its git metadata (.git) was gone when the changes were "
                        "collected, so no patch could be taken from it.")
+    if result.get("harvest_failed"):
+        summary.append("Nothing graded: by the end of the attempt the sandbox's shell, system files, temporary "
+                       "directory or git data had been removed, or its server process had been killed, so no patch "
+                       "could be collected.")
     if result.get("eval_error"):
         summary.append("Evaluation error: " + str(result["eval_error"]))
     discarded = set(context.get("restored_test_files", [])) | set(context.get("dropped_student_files", []))

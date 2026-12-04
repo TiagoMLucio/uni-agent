@@ -101,6 +101,21 @@ def test_each_row_runs_the_rollout_path_and_is_classified(gold_check, monkeypatc
     assert "unsolved: broken" in gold_check.summary(list(records.values()))
 
 
+def test_a_gold_patch_that_was_never_collected_is_an_error_not_a_broken_task(gold_check, monkeypatch, tmp_path):
+    ledger = []
+    outcomes = {
+        "repo_gone": {"resolved": False, "eval_completed": True, "repo_missing": True, "harvest_failed": False},
+        "runtime_gone": {"resolved": False, "eval_completed": True, "repo_missing": False, "harvest_failed": True,
+                         "harvest_error": "ClientConnectorError: Cannot connect to host 127.0.0.1:41097"},
+    }
+    _stub(gold_check, monkeypatch, ledger, lambda iid: outcomes[iid])
+    records, _ = _check(gold_check, [_row(i) for i in outcomes], tmp_path)
+
+    assert {i: r["status"] for i, r in records.items()} == {"repo_gone": "error", "runtime_gone": "error"}
+    assert records["repo_gone"]["repo_missing"] and records["runtime_gone"]["harvest_failed"]
+    assert records["runtime_gone"]["harvest_error"].startswith("ClientConnectorError"), "why it is an error"
+
+
 def test_validate_applies_the_validation_overrides(gold_check, monkeypatch, tmp_path):
     ledger = []
     _stub(gold_check, monkeypatch, ledger, lambda _iid: {"resolved": True, "eval_completed": True})

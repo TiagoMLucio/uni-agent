@@ -210,7 +210,7 @@ def reward_metrics(reward_result: dict, source_edited: float) -> dict[str, float
         "eval_completed": float(bool(reward_result.get("eval_completed", True))),
         "patch_apply_failed": float(bool(reward_result.get("patch_apply_failed", False))),
     }
-    for flag in ("eval_timed_out", "repo_missing"):
+    for flag in ("eval_timed_out", "repo_missing", "harvest_failed"):
         if flag in reward_result:
             out[AGENT_METRIC_PREFIX + flag] = float(bool(reward_result[flag]))
     if "empty_patch" in reward_result:
@@ -1158,9 +1158,8 @@ class UniAgentLoop(AgentLoopBase):
         num_turns = len({step.step_idx for step in trajectory})
         traj_exit_reason = trajectory[-1].exit_reason if trajectory else "unknown"
         metrics = interaction_result.get("metrics", {})
-        # an eval that never ran scores resolved=False, which is indistinguishable from a real failure
-        eval_incomplete = metrics.get("eval_completed", 1.0) < 1.0
-        should_mask_traj = eval_incomplete or traj_exit_reason in ENGINE_EXITS or (
+        # an eval that never ran trains as a failure, like any trajectory the policy produced; only the writer skips it
+        should_mask_traj = traj_exit_reason in ENGINE_EXITS or (
             self.mask_abnormal_exit_traj and traj_exit_reason != "finished"
         )
 

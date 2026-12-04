@@ -41,11 +41,11 @@ from swesmith.profiles import registry
 from uni_agent.async_logging import get_logger
 from uni_agent.interaction import AgentEnv
 from uni_agent.reward.base import (
-    NO_REPOSITORY,
     PATCH_EXTRACT_OK,
     AbstractRewardSpec,
     NothingToGrade,
     empty_patch_flag,
+    harvest_failure,
     patch_extract_command,
     read_patch,
 )
@@ -214,6 +214,7 @@ class SWESmithRewardSpec(AbstractRewardSpec):
             "eval_completed": False,
             "eval_timed_out": False,
             "repo_missing": False,
+            "harvest_failed": False,
             "eval_execution_time": None,
             "eval_report": None,
             "resolved": False,
@@ -246,10 +247,7 @@ class SWESmithRewardSpec(AbstractRewardSpec):
             except Exception as e:
                 # None, not "": an extraction that failed is not the agent changing nothing
                 patch = None
-                if NO_REPOSITORY.search(str(e)):
-                    result.update(repo_missing=True)
-                else:
-                    result["eval_error"] = f"patch harvest failed: {type(e).__name__}: {e}"
+                result.update(harvest_failure(e))
             if patch_span is not None:
                 patch_span.update(
                     output=trace_clip(patch, TRACE_PATCH_CHARS),
@@ -272,7 +270,7 @@ class SWESmithRewardSpec(AbstractRewardSpec):
         try:
             if result.get("eval_error"):
                 raise RuntimeError(result["eval_error"])
-            if result.get("repo_missing"):
+            if result.get("repo_missing") or result.get("harvest_failed"):
                 raise NothingToGrade
             with rollout_trace_span("eval_env_setup", metadata={"isolate": self.isolate}) as env_span:
                 if self.isolate:
@@ -342,7 +340,7 @@ class SWESmithRewardSpec(AbstractRewardSpec):
                     )
         except NothingToGrade:
             result["eval_completed"] = True
-            self.logger.info("The repository lost its git metadata: no prediction to grade, graded unresolved")
+            self.logger.info("No prediction could be taken from the sandbox: nothing to grade, graded unresolved")
         except Exception as e:
             self.logger.error(f"Failed to evaluate: {e}")
             result["eval_completed"] = False
@@ -359,7 +357,7 @@ class SWESmithRewardSpec(AbstractRewardSpec):
                     self.logger.error(f"Failed to close sibling eval env: {e}")
 
         # distinct from patch_apply_failed: the agent produced no diff at all. A failed
-        # extraction reports itself under eval_error instead.
+        # extraction reports itself under eval_error, repo_missing or harvest_failed instead.
         result.update(empty_patch_flag(patch))
 
         extra_info: dict = {}
@@ -378,7 +376,10 @@ class SWESmithRewardSpec(AbstractRewardSpec):
                 )
                 if feedback_span is not None:
                     feedback_span.update(output=trace_clip(extra_info["feedback"], TRACE_FEEDBACK_CHARS))
-        if self.agent_patch_diff_args:
+        if self.agent_patch_diff_args and (result.get("repo_missing") or result.get("harvest_failed")):
+            # the same extraction in the same sandbox, which has just failed
+            extra_info["agent_patch"] = ""
+        elif self.agent_patch_diff_args:
             # a wider re-render of the same prediction, for the reflector only; never fails a graded row
             try:
                 with rollout_trace_span(
@@ -391,8 +392,10 @@ class SWESmithRewardSpec(AbstractRewardSpec):
                 self.logger.error(f"Failed to extract the agent patch for the reflector: {e}")
                 extra_info["agent_patch"] = ""
         if result.get("eval_error"):
-            # the rollout dump keeps it: a trajectory masked for its grading names why
+            # the rollout dump keeps it: a trajectory whose grading broke names why
             extra_info["eval_error"] = result["eval_error"]
+        if result.get("harvest_error"):
+            extra_info["harvest_error"] = result["harvest_error"]
         if extra_info:
             result["reward_extra_info"] = extra_info
         # graded prediction, for the trace outcome only: kept out of reward_extra_info

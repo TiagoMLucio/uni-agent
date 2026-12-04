@@ -25,11 +25,11 @@ from swerex.exceptions import CommandTimeoutError
 from uni_agent.async_logging import get_logger
 from uni_agent.interaction import AgentEnv
 from uni_agent.reward.base import (
-    NO_REPOSITORY,
     PATCH_EXTRACT_OK,
     AbstractRewardSpec,
     NothingToGrade,
     empty_patch_flag,
+    harvest_failure,
     patch_extract_command,
 )
 from uni_agent.reward.registry import register_reward_spec
@@ -179,8 +179,8 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
 
     @auto_await
     async def compute_reward(self, **kwargs) -> tuple[bool, dict]:
-        result = {"eval_completed": False, "eval_timed_out": False, "repo_missing": False, "eval_execution_time": None,
-                  "eval_report": None, "resolved": False}
+        result = {"eval_completed": False, "eval_timed_out": False, "repo_missing": False, "harvest_failed": False,
+                  "eval_execution_time": None, "eval_report": None, "resolved": False}
         instance_id = self.metadata["instance_id"]
         tests = dict(self.metadata["tests"])
         tests["test.sh"] = long_tracebacks(tests["test.sh"])
@@ -192,10 +192,7 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
                 patch = raw.decode("utf-8", errors="backslashreplace")
             except Exception as e:
                 raw, patch = b"", None
-                if NO_REPOSITORY.search(str(e)):
-                    result.update(repo_missing=True)
-                else:
-                    result["eval_error"] = f"patch harvest failed: {type(e).__name__}: {e}"
+                result.update(harvest_failure(e))
             if patch_span is not None:
                 patch_span.update(output=trace_clip(patch, TRACE_PATCH_CHARS), metadata={"chars": len(patch or "")})
         drop = withheld_files(patch or "", self.metadata.get("patch") or "", graded)
@@ -208,7 +205,7 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
         try:
             if result.get("eval_error"):
                 raise RuntimeError(result["eval_error"])
-            if result.get("repo_missing"):
+            if result.get("repo_missing") or result.get("harvest_failed"):
                 raise NothingToGrade
             with rollout_trace_span("eval_env_setup", metadata={"isolate": self.isolate}) as env_span:
                 if self.isolate:
@@ -282,7 +279,7 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
                     )
         except NothingToGrade:
             result["eval_completed"] = True
-            self.logger.info(f"{instance_id} lost its git metadata: no prediction to grade, graded unresolved")
+            self.logger.info(f"{instance_id}: no prediction could be taken from the sandbox, graded unresolved")
         except Exception as e:
             self.logger.error(f"Failed to evaluate {instance_id}: {e}")
             result["eval_completed"] = False
@@ -316,15 +313,19 @@ class SWERebenchV21RewardSpec(AbstractRewardSpec):
                 )
                 if feedback_span is not None:
                     feedback_span.update(output=trace_clip(extra_info["feedback"], TRACE_FEEDBACK_CHARS))
-        if self.agent_patch_diff_args:
+        if self.agent_patch_diff_args and (result.get("repo_missing") or result.get("harvest_failed")):
+            extra_info["agent_patch"] = ""
+        elif self.agent_patch_diff_args:
             try:
                 extra_info["agent_patch"] = await self._get_interaction_env_patch(self.agent_patch_diff_args)
             except Exception as e:
                 self.logger.error(f"Failed to extract the agent patch for the reflector: {e}")
                 extra_info["agent_patch"] = ""
         if result.get("eval_error"):
-            # the rollout dump keeps it: a trajectory masked for its grading names why
+            # the rollout dump keeps it: a trajectory whose grading broke names why
             extra_info["eval_error"] = result["eval_error"]
+        if result.get("harvest_error"):
+            extra_info["harvest_error"] = result["harvest_error"]
         if extra_info:
             result["reward_extra_info"] = extra_info
         result["patch"] = patch

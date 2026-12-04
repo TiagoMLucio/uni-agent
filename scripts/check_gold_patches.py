@@ -12,7 +12,8 @@ policy does, so it is a silent zero in every run that trains or validates on it.
 
 Every row is appended to ``--out`` as it finishes, so an interrupted run keeps what it did.
 Statuses: ``solved``; ``unsolved`` (the eval ran and the gold patch failed: the task is broken on
-this path); ``error`` (setup, patch or eval did not complete: infrastructure, rerun it).
+this path); ``error`` (setup, patch or eval did not complete, or no patch could be collected for
+the eval: infrastructure, rerun it).
 """
 
 from __future__ import annotations
@@ -76,12 +77,12 @@ async def check_row(row: dict, base_config: dict, validate: bool, log_dir: Path 
         record.update({
             key: result.get(key)
             for key in ("resolved", "eval_completed", "patch_apply_failed", "empty_patch", "eval_error",
-                        "eval_execution_time", "verifier_stdout")
+                        "repo_missing", "harvest_failed", "harvest_error", "eval_execution_time", "verifier_stdout")
         })
         record["feedback"] = (result.get("reward_extra_info") or {}).get("feedback")
         if result.get("resolved"):
             record["status"] = "solved"
-        elif result.get("eval_completed"):
+        elif result.get("eval_completed") and not (result.get("repo_missing") or result.get("harvest_failed")):
             record["status"] = "unsolved"
         else:
             record["status"] = "error"
